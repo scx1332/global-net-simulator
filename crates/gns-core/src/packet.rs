@@ -58,6 +58,20 @@ impl Ecn {
     }
 }
 
+/// Largest UDP payload accepted by a send over IPv4 (65535 - 20 - 8).
+pub const MAX_UDP_PAYLOAD_V4: usize = 65_507;
+/// Largest UDP payload accepted by a send over IPv6 (65535 - 8).
+pub const MAX_UDP_PAYLOAD_V6: usize = 65_527;
+
+/// Largest UDP payload for a datagram to `dst`.
+pub fn max_udp_payload(dst: &SocketAddr) -> usize {
+    if dst.is_ipv6() {
+        MAX_UDP_PAYLOAD_V6
+    } else {
+        MAX_UDP_PAYLOAD_V4
+    }
+}
+
 /// Header sizes used to compute the IP size of a packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeaderSizes {

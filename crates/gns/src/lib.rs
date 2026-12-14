@@ -11,10 +11,15 @@ pub mod clock;
 pub mod flows;
 mod inbox;
 mod network;
+pub mod observe;
+pub mod placement;
 mod socket;
 mod worker;
 
+pub use gns_core::packet::{MAX_UDP_PAYLOAD_V4, MAX_UDP_PAYLOAD_V6};
 pub use network::{Network, RtConfig, overload_drops};
+pub use observe::{CaptureHandle, CaptureReport, Validity, ValidityThresholds};
+pub use placement::Placement;
 pub use socket::{
     DEFAULT_RECV_BUFFER, MAX_SEGMENTS, OverloadPolicy, RecvMeta, RxDatagram, Transmit, UdpSocket,
 };

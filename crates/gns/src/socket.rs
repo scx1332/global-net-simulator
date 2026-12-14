@@ -64,7 +64,8 @@ pub struct RecvMeta {
 pub struct Transmit<'a> {
     /// Destination.
     pub destination: SocketAddr,
-    /// ECN codepoint (Not-ECT if `None`).
+    /// ECN codepoint; `None`: the socket's default
+    /// ([`UdpSocket::set_ecn`], Not-ECT unless set).
     pub ecn: Option<Ecn>,
     /// Datagram(s).
     pub contents: &'a [u8],
@@ -95,6 +96,11 @@ struct RxQueue {
     limit: usize,
     waker: Option<Waker>,
     waiters: usize,
+    /// The socket is closed: deliveries are refused. Checked under the lock
+    /// so that no datagram is queued after `close` emptied the queue.
+    closed: bool,
+    /// The network has stopped: no datagram will arrive any more.
+    stopped: bool,
 }
 
 /// Outcome of [`SocketShared::deliver_batch`]: datagrams not queued.
@@ -129,6 +135,8 @@ pub(crate) struct SocketShared {
     pub counters: Counters,
     pub closed: AtomicBool,
     pub hop_limit: AtomicU8,
+    /// Default ECN codepoint (bits) of sends that do not give one.
+    pub ecn: AtomicU8,
     pub overload_wait: AtomicBool,
     next_id: AtomicU64,
     rx_limit: AtomicUsize,
@@ -148,6 +156,7 @@ impl SocketShared {
             counters: Counters::default(),
             closed: AtomicBool::new(false),
             hop_limit: AtomicU8::new(gns_core::packet::DEFAULT_HOP_LIMIT),
+            ecn: AtomicU8::new(0),
             overload_wait: AtomicBool::new(false),
             next_id: AtomicU64::new(0),
             rx_limit: AtomicUsize::new(DEFAULT_RECV_BUFFER),
@@ -159,32 +168,50 @@ impl SocketShared {
         (self.index << 40) | self.next_id.fetch_add(n, Ordering::Relaxed)
     }
 
-    /// Delivers a batch under one lock with at most one wake-up. Returns
-    /// the number of datagrams dropped because the buffer was full.
-    pub fn deliver_batch(&self, batch: &mut Vec<RxDatagram>) -> Delivery {
-        if self.closed.load(Ordering::Relaxed) {
-            let n = batch.len() as u64;
-            batch.clear();
-            return Delivery {
-                rx_buffer_full: 0,
-                closed: n,
-            };
-        }
+    /// Delivers a batch under one lock with at most one wake-up. `marks`,
+    /// if given, receives per datagram in order `None` if it was queued or
+    /// the reason it was refused.
+    pub fn deliver_batch(
+        &self,
+        batch: &mut Vec<RxDatagram>,
+        mut marks: Option<&mut Vec<Option<DropReason>>>,
+    ) -> Delivery {
         let mut dropped = 0u64;
+        let mut closed = 0u64;
         let mut accepted = 0u64;
         let mut bytes = 0u64;
         let (waker, notify) = {
             let mut rx = self.rx.lock().expect("rx lock");
             for d in batch.drain(..) {
+                let mut mark = |m| {
+                    if let Some(v) = marks.as_deref_mut() {
+                        v.push(m);
+                    }
+                };
+                if rx.closed {
+                    closed += 1;
+                    mark(Some(DropReason::NoSocket));
+                    continue;
+                }
                 let len = d.payload.len();
                 if rx.bytes + len > rx.limit {
                     dropped += 1;
+                    mark(Some(DropReason::RxBufferFull));
                     continue;
                 }
                 rx.bytes += len;
                 accepted += 1;
                 bytes += len as u64;
                 rx.q.push_back(d);
+                mark(None);
+            }
+            // Counted under the lock: once a socket is closed (under this
+            // lock) its counters are final.
+            let c = &self.counters;
+            c.rx_packets.fetch_add(accepted, Ordering::Relaxed);
+            c.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            if dropped > 0 {
+                c.rx_full.fetch_add(dropped, Ordering::Relaxed);
             }
             let w = if accepted > 0 { rx.waker.take() } else { None };
             (w, accepted > 0 && rx.waiters > 0)
@@ -195,16 +222,22 @@ impl SocketShared {
         if let Some(w) = waker {
             w.wake();
         }
-        self.counters
-            .rx_packets
-            .fetch_add(accepted, Ordering::Relaxed);
-        self.counters.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
-        if dropped > 0 {
-            self.counters.rx_full.fetch_add(dropped, Ordering::Relaxed);
-        }
         Delivery {
             rx_buffer_full: dropped,
-            closed: 0,
+            closed,
+        }
+    }
+
+    /// Wakes every receiver: the network has stopped.
+    pub fn network_stopped(&self) {
+        let waker = {
+            let mut rx = self.rx.lock().expect("rx lock");
+            rx.stopped = true;
+            rx.waker.take()
+        };
+        self.cv.notify_all();
+        if let Some(w) = waker {
+            w.wake();
         }
     }
 
@@ -228,6 +261,7 @@ impl SocketShared {
         self.closed.store(true, Ordering::SeqCst);
         let waker = {
             let mut rx = self.rx.lock().expect("rx lock");
+            rx.closed = true;
             rx.q.clear();
             rx.bytes = 0;
             rx.waker.take()
@@ -255,6 +289,10 @@ fn closed_err() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "socket is closed")
 }
 
+fn stopped_err() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "network is stopped")
+}
+
 impl UdpSocket {
     /// Bound local address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -274,6 +312,20 @@ impl UdpSocket {
     /// Sets the hop limit (TTL) of sent packets.
     pub fn set_ttl(&self, ttl: u8) {
         self.inner.hop_limit.store(ttl, Ordering::Relaxed);
+    }
+
+    /// Sets the ECN codepoint of datagrams sent without one: by
+    /// [`send_to`](Self::send_to), [`send_bytes_to`](Self::send_bytes_to)
+    /// and transmits whose `ecn` is `None` (default Not-ECT). Queues with ECN
+    /// marking (CoDel, FQ-CoDel) mark ECN-capable packets (ECT(0), ECT(1))
+    /// as CE instead of dropping them; Not-ECT packets are dropped.
+    pub fn set_ecn(&self, ecn: Ecn) {
+        self.inner.ecn.store(ecn.bits(), Ordering::Relaxed);
+    }
+
+    /// The default ECN codepoint (see [`set_ecn`](Self::set_ecn)).
+    pub fn ecn(&self) -> Ecn {
+        Ecn::from_bits(self.inner.ecn.load(Ordering::Relaxed))
     }
 
     /// Sets the receive buffer limit in payload bytes. Datagrams already
@@ -312,7 +364,7 @@ impl UdpSocket {
     pub fn send_bytes_to(&self, payload: Bytes, dst: SocketAddr) -> io::Result<()> {
         let mut one = std::iter::once(payload);
         self.net
-            .send(&self.inner, dst, None, Ecn::NotEct, &mut one, true)
+            .send(&self.inner, dst, None, self.ecn(), &mut one, true)
             .map(|_| ())
     }
 
@@ -327,7 +379,7 @@ impl UdpSocket {
             t.segment_size,
             t.destination,
             t.src_ip,
-            t.ecn.unwrap_or_default(),
+            t.ecn.unwrap_or_else(|| self.ecn()),
         )
     }
 
@@ -382,20 +434,24 @@ impl UdpSocket {
         n
     }
 
-    /// Takes up to `max` queued datagrams without waiting.
+    /// Takes up to `max` queued datagrams without waiting (`WouldBlock` if
+    /// none; `NotConnected` once the network has stopped and the queue is
+    /// empty).
     pub fn try_recv_batch(&self, out: &mut Vec<RxDatagram>, max: usize) -> io::Result<usize> {
-        if self.inner.closed.load(Ordering::Relaxed) {
+        let mut rx = self.inner.rx.lock().expect("rx lock");
+        if rx.closed {
             return Err(closed_err());
         }
-        let mut rx = self.inner.rx.lock().expect("rx lock");
         match self.take_batch(&mut rx, out, max) {
+            0 if rx.stopped => Err(stopped_err()),
             0 => Err(io::ErrorKind::WouldBlock.into()),
             n => Ok(n),
         }
     }
 
     /// Waits until at least one datagram is queued (or `timeout` passes)
-    /// and takes up to `max`. Returns `TimedOut` on timeout.
+    /// and takes up to `max`. Returns `TimedOut` on timeout, and
+    /// `NotConnected` once the network has stopped and the queue is empty.
     pub fn recv_batch(
         &self,
         out: &mut Vec<RxDatagram>,
@@ -405,12 +461,15 @@ impl UdpSocket {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut rx = self.inner.rx.lock().expect("rx lock");
         loop {
-            if self.inner.closed.load(Ordering::Relaxed) {
+            if rx.closed {
                 return Err(closed_err());
             }
             let n = self.take_batch(&mut rx, out, max);
             if n > 0 {
                 return Ok(n);
+            }
+            if rx.stopped {
+                return Err(stopped_err());
             }
             rx.waiters += 1;
             rx = match deadline {
@@ -485,10 +544,13 @@ impl UdpSocket {
     ) -> Poll<io::Result<usize>> {
         let max = bufs.len().min(meta.len());
         let mut rx = self.inner.rx.lock().expect("rx lock");
-        if self.inner.closed.load(Ordering::Relaxed) {
+        if rx.closed {
             return Poll::Ready(Err(closed_err()));
         }
         if rx.q.is_empty() {
+            if rx.stopped {
+                return Poll::Ready(Err(stopped_err()));
+            }
             rx.waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
@@ -517,10 +579,13 @@ impl UdpSocket {
         max: usize,
     ) -> Poll<io::Result<usize>> {
         let mut rx = self.inner.rx.lock().expect("rx lock");
-        if self.inner.closed.load(Ordering::Relaxed) {
+        if rx.closed {
             return Poll::Ready(Err(closed_err()));
         }
         if rx.q.is_empty() {
+            if rx.stopped {
+                return Poll::Ready(Err(stopped_err()));
+            }
             rx.waker = Some(cx.waker().clone());
             return Poll::Pending;
         }

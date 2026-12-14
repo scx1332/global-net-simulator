@@ -1,0 +1,70 @@
+# A path whose propagation delay steps from 20 ms to 120 ms and back, as
+# when a route changes to a longer path.
+#
+#   client --(lan)-- r1 ==(200 Mbit/s, 20 ms)== r2 --(lan)-- server
+#
+# At 1 s the r1--r2 delay becomes 120 ms in both directions; at 3 s it
+# returns to 20 ms. Packets already in propagation keep the delay they
+# were sent with; after the step back the 20 ms packets catch up with the
+# 120 ms ones and are held back by the FIFO rule (no reordering), so the
+# receiver sees a short gap and then a burst.
+#
+#   gns check examples/delay-step.toml
+#   gns run examples/delay-step.toml --virtual --series target/delay-step.csv
+
+[simulation]
+seed = 3
+
+[[host]]
+name = "client"
+ip = "10.0.1.1"
+
+[[host]]
+name = "server"
+ip = "10.0.2.1"
+
+[[router]]
+name = "r1"
+
+[[router]]
+name = "r2"
+
+[[link]]
+a = "client"
+b = "r1"
+profile = "lan"
+
+[[link]]
+a = "r1"
+b = "r2"
+rate = "200mbit"
+delay = "20ms"
+queue = "50ms"
+
+[[link]]
+a = "r2"
+b = "server"
+profile = "lan"
+
+[[event]]
+at = "1s"
+link = "r1--r2"
+set = { delay = "120ms" }
+
+[[event]]
+at = "3s"
+link = "r1--r2"
+set = { delay = "20ms" }
+
+[[flow]]
+name = "request"
+from = "client"
+to = "server"
+rate = "1mbit"
+size = 200
+
+[[flow]]
+name = "stream"
+from = "server"
+to = "client"
+rate = "20mbit"

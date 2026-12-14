@@ -406,8 +406,17 @@ fn many_hosts_many_flows_shared_bottleneck() {
         assert_eq!(r.reordered, 0, "{}", r.name);
         worst = worst.max(r.rx_lateness.unwrap().p99);
     }
-    let sockets = run.snapshot.sockets.len();
-    assert_eq!(sockets, 2 * flows.len());
+    // The generator's sockets are closed by now: their counters are in the
+    // hosts' totals.
+    assert!(run.snapshot.sockets.is_empty());
+    let sent: u64 = run.reports.iter().map(|r| r.sent).sum();
+    let tx: u64 = run
+        .snapshot
+        .nodes
+        .iter()
+        .map(|n| n.closed_sockets.tx_packets)
+        .sum();
+    assert_eq!(tx, sent);
     println!(
         "many flows: {} flows, worst p99 receive lateness {} us",
         flows.len(),

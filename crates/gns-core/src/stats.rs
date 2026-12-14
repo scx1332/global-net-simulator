@@ -9,12 +9,18 @@ use std::fmt;
 pub enum DropReason {
     /// Egress queue full (link direction).
     QueueFull,
+    /// Dropped by the queue discipline's active queue management (CoDel)
+    /// when the packet was selected for transmission.
+    Aqm,
     /// IP size above the direction's MTU.
     MtuExceeded,
     /// Selected by the loss model.
     Loss,
     /// Safety bound of bytes in propagation reached.
     InFlightLimit,
+    /// The link was down: the packet was queued or in propagation when it
+    /// went down, or was offered while it was down.
+    LinkDown,
     /// The simulator could not keep up (real time: worker inbox full).
     Overload,
     /// No route to the destination.
@@ -33,11 +39,13 @@ pub enum DropReason {
 
 impl DropReason {
     /// All reasons, in index order.
-    pub const ALL: [DropReason; 11] = [
+    pub const ALL: [DropReason; 13] = [
         DropReason::QueueFull,
+        DropReason::Aqm,
         DropReason::MtuExceeded,
         DropReason::Loss,
         DropReason::InFlightLimit,
+        DropReason::LinkDown,
         DropReason::Overload,
         DropReason::NoRoute,
         DropReason::HopLimitExceeded,
@@ -51,9 +59,11 @@ impl DropReason {
     pub fn name(self) -> &'static str {
         match self {
             DropReason::QueueFull => "queue_full",
+            DropReason::Aqm => "aqm",
             DropReason::MtuExceeded => "mtu_exceeded",
             DropReason::Loss => "loss",
             DropReason::InFlightLimit => "in_flight_limit",
+            DropReason::LinkDown => "link_down",
             DropReason::Overload => "overload",
             DropReason::NoRoute => "no_route",
             DropReason::HopLimitExceeded => "hop_limit_exceeded",
@@ -67,6 +77,25 @@ impl DropReason {
     fn index(self) -> usize {
         self as usize
     }
+
+    /// Parses a name produced by [`name`](Self::name).
+    pub fn from_name(s: &str) -> Option<DropReason> {
+        DropReason::ALL.iter().copied().find(|r| r.name() == s)
+    }
+
+    /// True for reasons counted by link directions (the model's own
+    /// losses), false for node, socket and simulator reasons.
+    pub fn is_link(self) -> bool {
+        matches!(
+            self,
+            DropReason::QueueFull
+                | DropReason::Aqm
+                | DropReason::MtuExceeded
+                | DropReason::Loss
+                | DropReason::InFlightLimit
+                | DropReason::LinkDown
+        )
+    }
 }
 
 impl fmt::Display for DropReason {
@@ -75,9 +104,18 @@ impl fmt::Display for DropReason {
     }
 }
 
-/// Drop counters by reason. Serialised as a map of the non-zero reasons.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Drop counters by reason. Serialised, and printed with `{:?}`, as a map
+/// of the non-zero reasons.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Drops([u64; DropReason::ALL.len()]);
+
+impl std::fmt::Debug for Drops {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.iter().map(|(r, n)| (r.name(), n)))
+            .finish()
+    }
+}
 
 impl Drops {
     /// Counts one drop.
@@ -235,6 +273,11 @@ impl Histogram {
     pub fn max(&self) -> u64 {
         self.max
     }
+    /// Exact sum of the recorded values.
+    pub fn sum(&self) -> u128 {
+        self.sum
+    }
+
     /// Arithmetic mean (0 if empty).
     pub fn mean(&self) -> f64 {
         if self.count == 0 {
@@ -368,6 +411,8 @@ pub struct DirectionStats {
     pub corrupted: u64,
     /// Packets held back by the reordering stage.
     pub reordered: u64,
+    /// Packets marked CE by the queue discipline instead of being dropped.
+    pub ecn_marked: u64,
     /// Packets waiting in the queue now.
     pub queue_packets: u64,
     /// Frame bytes waiting in the queue now.
@@ -382,6 +427,11 @@ pub struct DirectionStats {
     pub in_flight_bytes: u64,
     /// Packets admitted later than their logical time (real time only).
     pub late_admissions: u64,
+    /// Parameter or link-state changes applied later than their scheduled
+    /// time (real time only).
+    pub late_changes: u64,
+    /// True while the link direction is down.
+    pub down: bool,
     /// Modelled one-way delay of delivered packets: arrival minus offer time.
     pub delay: Histogram,
     /// Real time: release time minus modelled arrival time.
@@ -436,6 +486,18 @@ pub struct SocketStats {
     pub send_errors: u64,
 }
 
+impl SocketStats {
+    /// Adds another socket's counters.
+    pub fn merge(&mut self, o: &SocketStats) {
+        self.tx_packets += o.tx_packets;
+        self.tx_bytes += o.tx_bytes;
+        self.rx_packets += o.rx_packets;
+        self.rx_bytes += o.rx_bytes;
+        self.drops.merge(&o.drops);
+        self.send_errors += o.send_errors;
+    }
+}
+
 /// One direction in a snapshot.
 #[derive(Clone, Debug, Serialize)]
 pub struct DirectionSnapshot {
@@ -465,6 +527,9 @@ pub struct NodeSnapshot {
     /// Counters.
     #[serde(flatten)]
     pub stats: NodeStats,
+    /// Sum of the counters of this host's closed sockets (closed sockets
+    /// leave [`Snapshot::sockets`]).
+    pub closed_sockets: SocketStats,
 }
 
 /// One socket in a snapshot.
@@ -488,7 +553,8 @@ pub struct Snapshot {
     pub links: Vec<LinkSnapshot>,
     /// Nodes.
     pub nodes: Vec<NodeSnapshot>,
-    /// Sockets.
+    /// Open sockets. A closed socket's counters are added to its host's
+    /// `closed_sockets` total.
     pub sockets: Vec<SocketSnapshot>,
 }
 
@@ -566,5 +632,7 @@ mod tests {
         assert_eq!(d.total(), 4);
         let json = serde_json::to_string(&d).unwrap();
         assert_eq!(json, r#"{"queue_full":3,"loss":1}"#);
+        assert_eq!(format!("{d:?}"), r#"{"queue_full": 3, "loss": 1}"#);
+        assert_eq!(format!("{:?}", Drops::default()), "{}");
     }
 }

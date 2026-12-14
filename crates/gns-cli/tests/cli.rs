@@ -97,3 +97,50 @@ fn bad_flow_spec_is_rejected() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("unknown key 'speed'"), "{err}");
 }
+
+#[test]
+fn quick_validation_passes() {
+    // The model checks only: the real-time comparisons belong to the full
+    // `gns validate` run, which needs a quiet machine and a release build.
+    let out = gns(&["validate", "--quick", "--no-real-time", "--json"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["failed"], 0);
+    assert!(v["checks"].as_array().unwrap().len() >= 12);
+}
+
+#[test]
+fn every_example_runs_in_virtual_time() {
+    for ex in examples() {
+        let out = gns(&[
+            "run",
+            ex.to_str().unwrap(),
+            "--virtual",
+            "--duration",
+            "500ms",
+            "--json",
+        ]);
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            ex.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["mode"], "virtual");
+        assert!(v["snapshot"]["links"].is_array());
+        // Every example defines built-in flows, and some traffic gets through.
+        let reports = v["reports"].as_array().unwrap();
+        assert!(!reports.is_empty(), "{}", ex.display());
+        assert!(
+            reports.iter().any(|r| r["received"].as_u64().unwrap() > 0),
+            "{}",
+            ex.display()
+        );
+    }
+}

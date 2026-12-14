@@ -37,6 +37,10 @@ pub struct RunOptions {
     pub spin: Duration,
     /// Most datagrams per segmented send of one flow.
     pub max_batch: usize,
+    /// Network time at which the traffic starts (flow start times are
+    /// relative to it). `None`, or a time less than 5 ms ahead: 20 ms after
+    /// the call, leaving time for setup.
+    pub begin_at: Option<Duration>,
 }
 
 impl Default for RunOptions {
@@ -48,6 +52,7 @@ impl Default for RunOptions {
             receiver_threads: 2,
             spin: Duration::from_micros(50),
             max_batch: 32,
+            begin_at: None,
         }
     }
 }
@@ -83,8 +88,16 @@ impl Wake for ThreadWaker {
     }
 }
 
-/// Sends every due datagram of `f` at `now` as segmented transmits.
+/// Sends every due datagram of `f` at `now` as segmented transmits (one
+/// datagram per send when sizes vary).
 fn send_due(f: &mut TxFlow, now: u64, max_batch: usize) {
+    if !f.source.fixed_size() {
+        while f.source.next_send().is_some_and(|t| t <= now) {
+            let p = f.source.next_payload(now);
+            let _ = f.socket.send_bytes_to(p, f.dst);
+        }
+        return;
+    }
     while f.source.next_send().is_some_and(|t| t <= now) {
         let mut buf = BytesMut::with_capacity(f.size * max_batch);
         let mut k = 0;
@@ -188,7 +201,13 @@ pub fn run_flows(net: &Network, flows: &[FlowSpec], opts: &RunOptions) -> Result
     let mut rx: Vec<Vec<(usize, UdpSocket, FlowSink)>> = (0..opts.receiver_threads.max(1))
         .map(|_| Vec::new())
         .collect();
-    let begin = net.now() + 20_000_000; // start 20 ms from now, after setup
+    // Start 20 ms from now (after setup) unless told otherwise.
+    let now = net.now();
+    let begin = opts
+        .begin_at
+        .map(|b| u64::try_from(b.as_nanos()).unwrap_or(u64::MAX))
+        .filter(|&b| b >= now + 5_000_000)
+        .unwrap_or(now + 20_000_000);
     let end_all = begin + opts.duration.as_nanos() as u64;
     let mut n_cbr = 0;
     for (i, spec) in flows.iter().enumerate() {
@@ -206,10 +225,11 @@ pub fn run_flows(net: &Network, flows: &[FlowSpec], opts: &RunOptions) -> Result
         rx[i % threads].push((i, r, FlowSink::new(ep.ip_overhead)));
         match spec.rate {
             FlowRate::Cbr(rate) => {
-                let pacer = Pacer::new(ep.ip_size, rate, start, end);
+                let source =
+                    FlowSource::for_flow(i as u32, spec, &ep, rate, start, end, topo.settings.seed);
                 let f = TxFlow {
                     socket: s,
-                    source: FlowSource::new(i as u32, spec.size, ep.ip_size, pacer),
+                    source,
                     dst: ep.dst,
                     size: spec.size,
                 };

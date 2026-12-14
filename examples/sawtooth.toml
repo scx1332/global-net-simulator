@@ -1,0 +1,53 @@
+# A bottleneck whose rate follows a sawtooth: it falls linearly from
+# 80 Mbit/s to 10 Mbit/s over 1.9 s, jumps back to 80 Mbit/s, and repeats
+# every 2 s (like a radio link that degrades and recovers).
+#
+#   sender --(lan)-- bs ==(80..10 Mbit/s, 15 ms)== ue
+#
+# The ramp is applied in 10 ms steps (190 steps per period). A 30 Mbit/s
+# flow fits while the rate is above 30 Mbit/s; below that the 100 ms queue
+# fills and the tail is dropped.
+#
+#   gns check examples/sawtooth.toml
+#   gns run examples/sawtooth.toml --virtual --duration 8s --series target/sawtooth.csv
+
+[simulation]
+seed = 9
+
+[[host]]
+name = "sender"
+ip = "10.0.0.1"
+
+[[host]]
+name = "ue"
+ip = "10.0.9.1"
+
+[[router]]
+name = "bs"
+
+[[link]]
+a = "sender"
+b = "bs"
+profile = "lan"
+
+[[link]]
+a = "bs"
+b = "ue"
+delay = "15ms"
+queue = "100ms"
+a_to_b = { rate = "80mbit" }
+b_to_a = { rate = "20mbit" }
+
+[[event]]
+at = "0s"
+direction = "bs->ue"
+ramp = { rate = ["80mbit", "10mbit"] }
+duration = "1.9s"
+repeat = 4
+every = "2s"
+
+[[flow]]
+name = "download"
+from = "sender"
+to = "ue"
+rate = "30mbit"

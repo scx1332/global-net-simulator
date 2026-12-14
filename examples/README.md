@@ -1,12 +1,22 @@
 # Example topologies
 
-One diagram per example. Rounded boxes are hosts (with their addresses),
-hexagons are routers. A label gives the rate and the one-way delay of a
-link; thick lines are links between routers, with their queue limit. Where
-the two directions of a link differ, each direction has its own arrow.
+One diagram per example file in this directory, printed by
+`gns diagram examples/<name>.toml` from the resolved topology (profiles,
+defaults and geographic delays applied). Rounded boxes are hosts with their
+addresses, hexagons are routers. A link label gives the rate and the one-way
+delay, then the jitter (±), the loss and the other impairments when set;
+"bursty loss" is a Gilbert-Elliott model, shown with its long-run mean.
+Thick lines are links between routers; their labels add the queue limit. A
+queue discipline other than drop-tail is named on the link. Where the two
+directions of a link differ, each direction has its own arrow and queue
+limit. "scheduled changes" marks a link or direction that the example's
+timeline changes during the run; the events are listed below the diagram.
 
-The diagrams and tables are generated from the output of `gns check`, which
-prints every resolved parameter and the routes.
+This page is generated. After changing an example, regenerate it with
+
+```
+GNS_UPDATE_EXAMPLES=1 cargo test -p gns-cli --test examples_page
+```
 
 ## two-hosts
 
@@ -23,14 +33,15 @@ flowchart LR
 
 Built-in traffic of this example:
 
-| flow | from | to | settings |
-|---|---|---|---|
-| client->server#0 | client | server | rate 50 Mbit/s size 1200 bytes |
-| server->client#1 | server | client | rate 1 Mbit/s size 100 bytes ipv6 |
+| flow | from | to | rate | payload | active |
+|---|---|---|---|---|---|
+| client->server#0 | client | server | 50 Mbit/s | 1200 bytes | whole run |
+| server->client#1 | server | client | 1 Mbit/s | 100 bytes over IPv6 | whole run |
 
 ```
 gns check examples/two-hosts.toml
 gns run examples/two-hosts.toml --virtual
+gns run examples/two-hosts.toml --duration 3s
 ```
 
 ## transatlantic
@@ -54,15 +65,16 @@ flowchart LR
 
 Built-in traffic of this example:
 
-| flow | from | to | settings |
-|---|---|---|---|
-| steady | alice | bob | rate 40 Mbit/s size 1200 bytes |
-| burst | alice | bob | rate 100 Mbit/s size 1200 bytes |
-| reverse | bob | alice | rate 5 Mbit/s size 200 bytes |
+| flow | from | to | rate | payload | active |
+|---|---|---|---|---|---|
+| steady | alice | bob | 40 Mbit/s | 1200 bytes | whole run |
+| burst | alice | bob | 100 Mbit/s | 1200 bytes | 1 s to 2 s |
+| reverse | bob | alice | 5 Mbit/s | 200 bytes | whole run |
 
 ```
 gns check examples/transatlantic.toml
 gns run examples/transatlantic.toml --virtual
+gns run examples/transatlantic.toml --duration 3s --links
 ```
 
 ## shared-bottleneck
@@ -84,7 +96,7 @@ flowchart LR
     c1 ---|"1 Gbit/s · 50 µs"| site_a
     c2 ---|"1 Gbit/s · 50 µs"| site_a
     c3 ---|"1 Gbit/s · 50 µs"| site_a
-    c4 ---|"20 Mbit/s · 3 ms ± 5 ms · bursty loss"| site_a
+    c4 ---|"20 Mbit/s · 3 ms ± 5 ms · bursty loss 1.25#37;"| site_a
     site_a ===|"1 Gbit/s · 18 ms<br/>queue 4 MiB"| site_b
     site_b ---|"10 Gbit/s · 25 µs"| s1
     site_b ---|"10 Gbit/s · 25 µs"| s2
@@ -96,21 +108,22 @@ flowchart LR
 
 Built-in traffic of this example:
 
-| flow | from | to | settings |
-|---|---|---|---|
-| s1->c1 | s1 | c1 | rate 250 Mbit/s size 1200 bytes |
-| s2->c2 | s2 | c2 | rate 250 Mbit/s size 1200 bytes |
-| s3->c3 | s3 | c3 | rate 250 Mbit/s size 1200 bytes |
-| s4->c4 | s4 | c4 | rate 10 Mbit/s size 1200 bytes |
-| surge s1->c2 | s1 | c2 | rate 400 Mbit/s size 1200 bytes |
-| c1->s1 | c1 | s1 | rate 2 Mbit/s size 100 bytes |
-| c2->s2 | c2 | s2 | rate 2 Mbit/s size 100 bytes |
-| c3->s3 | c3 | s3 | rate 2 Mbit/s size 100 bytes |
-| c4->s4 | c4 | s4 | rate 2 Mbit/s size 100 bytes |
+| flow | from | to | rate | payload | active |
+|---|---|---|---|---|---|
+| s1->c1 | s1 | c1 | 250 Mbit/s | 1200 bytes | whole run |
+| s2->c2 | s2 | c2 | 250 Mbit/s | 1200 bytes | whole run |
+| s3->c3 | s3 | c3 | 250 Mbit/s | 1200 bytes | whole run |
+| s4->c4 | s4 | c4 | 10 Mbit/s | 1200 bytes | whole run |
+| surge s1->c2 | s1 | c2 | 400 Mbit/s | 1200 bytes | 1 s to 1.5 s |
+| c1->s1 | c1 | s1 | 2 Mbit/s | 100 bytes | whole run |
+| c2->s2 | c2 | s2 | 2 Mbit/s | 100 bytes | whole run |
+| c3->s3 | c3 | s3 | 2 Mbit/s | 100 bytes | whole run |
+| c4->s4 | c4 | s4 | 2 Mbit/s | 100 bytes | whole run |
 
 ```
 gns check examples/shared-bottleneck.toml
-gns run examples/shared-bottleneck.toml --virtual
+gns run examples/shared-bottleneck.toml --virtual --links
+gns run examples/shared-bottleneck.toml --workers 4 --links
 ```
 
 ## mobile
@@ -123,8 +136,8 @@ flowchart LR
     server(["server<br/>10.20.0.2"]):::host
     tower_gw{{"tower-gw"}}:::router
     dc_edge{{"dc-edge"}}:::router
-    phone -->|"10 Mbit/s · 20 ms ± 4 ms · bursty loss<br/>queue 100 ms"| tower_gw
-    tower_gw -->|"30 Mbit/s · 20 ms ± 4 ms · loss 0.05%<br/>queue 200 ms"| phone
+    phone -->|"10 Mbit/s · 20 ms ± 4 ms · bursty loss 1.07#37;<br/>queue 100 ms"| tower_gw
+    tower_gw -->|"30 Mbit/s · 20 ms ± 4 ms · loss 0.05#37;<br/>queue 200 ms"| phone
     tower_gw ===|"1 Gbit/s · 4 ms<br/>queue 10 ms"| dc_edge
     dc_edge ---|"10 Gbit/s · 25 µs"| server
     classDef host fill:#e8f1fb,stroke:#3b6ea5,color:#1b2b3a
@@ -133,13 +146,12 @@ flowchart LR
 
 Built-in traffic of this example:
 
-| flow | from | to | settings |
-|---|---|---|---|
-| upload | phone | server | rate 8 Mbit/s size 1200 bytes |
-| download | server | phone | rate 20 Mbit/s size 1200 bytes |
+| flow | from | to | rate | payload | active |
+|---|---|---|---|---|---|
+| upload | phone | server | 8 Mbit/s | 1200 bytes | whole run |
+| download | server | phone | 20 Mbit/s | 1200 bytes | whole run |
 
 ```
-gns check examples/mobile.toml
 gns run examples/mobile.toml --virtual
 ```
 
@@ -184,14 +196,151 @@ flowchart LR
 
 Built-in traffic of this example:
 
-| flow | from | to | settings |
-|---|---|---|---|
-| h-fra->h-nyc#0 | h-fra | h-nyc | rate 20 Mbit/s size 1200 bytes |
-| h-fra->h-syd#1 | h-fra | h-syd | rate 20 Mbit/s size 1200 bytes |
-| h-tyo->h-sao#2 | h-tyo | h-sao | rate 20 Mbit/s size 1200 bytes |
-| h-syd->h-fra#3 | h-syd | h-fra | rate 20 Mbit/s size 1200 bytes |
+| flow | from | to | rate | payload | active |
+|---|---|---|---|---|---|
+| h-fra->h-nyc#0 | h-fra | h-nyc | 20 Mbit/s | 1200 bytes | whole run |
+| h-fra->h-syd#1 | h-fra | h-syd | 20 Mbit/s | 1200 bytes | whole run |
+| h-tyo->h-sao#2 | h-tyo | h-sao | 20 Mbit/s | 1200 bytes | whole run |
+| h-syd->h-fra#3 | h-syd | h-fra | 20 Mbit/s | 1200 bytes | whole run |
 
 ```
-gns check examples/world.toml
+gns check examples/world.toml       # shows computed delays and routes
 gns run examples/world.toml --virtual
+```
+
+## delay-step
+
+A path whose propagation delay steps from 20 ms to 120 ms and back, as when a route changes to a longer path.
+
+```mermaid
+flowchart LR
+    client(["client<br/>10.0.1.1"]):::host
+    server(["server<br/>10.0.2.1"]):::host
+    r1{{"r1"}}:::router
+    r2{{"r2"}}:::router
+    client ---|"1 Gbit/s · 50 µs"| r1
+    r1 ===|"200 Mbit/s · 20 ms<br/>queue 50 ms<br/>scheduled changes"| r2
+    r2 ---|"1 Gbit/s · 50 µs"| server
+    classDef host fill:#e8f1fb,stroke:#3b6ea5,color:#1b2b3a
+    classDef router fill:#fdf3e1,stroke:#b07a1e,color:#3a2b10
+```
+
+Scheduled changes:
+
+| link or direction | event |
+|---|---|
+| `r1--r2` | `at 1s: set delay 120ms` |
+| `r1--r2` | `at 3s: set delay 20ms` |
+
+Built-in traffic of this example:
+
+| flow | from | to | rate | payload | active |
+|---|---|---|---|---|---|
+| request | client | server | 1 Mbit/s | 200 bytes | whole run |
+| stream | server | client | 20 Mbit/s | 1200 bytes | whole run |
+
+```
+gns check examples/delay-step.toml
+gns run examples/delay-step.toml --virtual --series target/delay-step.csv
+```
+
+## fq-codel
+
+Flow queueing with CoDel on a shared bottleneck.
+
+```mermaid
+flowchart LR
+    bulk(["bulk<br/>10.0.1.1"]):::host
+    voice(["voice<br/>10.0.1.2"]):::host
+    sink(["sink<br/>10.0.2.1"]):::host
+    peer(["peer<br/>10.0.2.2"]):::host
+    gw{{"gw"}}:::router
+    isp{{"isp"}}:::router
+    bulk ---|"1 Gbit/s · 50 µs"| gw
+    voice ---|"1 Gbit/s · 50 µs"| gw
+    gw ===|"100 Mbit/s · 10 ms<br/>queue 1000 packets · fq_codel"| isp
+    isp ---|"1 Gbit/s · 50 µs"| sink
+    isp ---|"1 Gbit/s · 50 µs"| peer
+    classDef host fill:#e8f1fb,stroke:#3b6ea5,color:#1b2b3a
+    classDef router fill:#fdf3e1,stroke:#b07a1e,color:#3a2b10
+```
+
+Built-in traffic of this example:
+
+| flow | from | to | rate | payload | active |
+|---|---|---|---|---|---|
+| bulk | bulk | sink | 130 Mbit/s | 1200 bytes | whole run |
+| voice | voice | peer | 200 kbit/s | 160 bytes | whole run |
+
+```
+gns check examples/fq-codel.toml
+gns run examples/fq-codel.toml --virtual --links
+```
+
+## outage
+
+A link that goes down for 2 seconds.
+
+```mermaid
+flowchart LR
+    alice(["alice<br/>10.0.1.1"]):::host
+    bob(["bob<br/>10.0.2.1"]):::host
+    edge{{"edge"}}:::router
+    core{{"core"}}:::router
+    alice ---|"1 Gbit/s · 50 µs"| edge
+    edge ===|"50 Mbit/s · 30 ms<br/>queue 100 ms<br/>scheduled changes"| core
+    core ---|"1 Gbit/s · 50 µs"| bob
+    classDef host fill:#e8f1fb,stroke:#3b6ea5,color:#1b2b3a
+    classDef router fill:#fdf3e1,stroke:#b07a1e,color:#3a2b10
+```
+
+Scheduled changes:
+
+| link or direction | event |
+|---|---|
+| `edge--core` | `at 1500ms: down for 2s` |
+
+Built-in traffic of this example:
+
+| flow | from | to | rate | payload | active |
+|---|---|---|---|---|---|
+| alice->bob | alice | bob | 10 Mbit/s | 1200 bytes | whole run |
+| bob->alice | bob | alice | 1 Mbit/s | 200 bytes | whole run |
+
+```
+gns check examples/outage.toml
+gns run examples/outage.toml --virtual --duration 5s --links
+```
+
+## sawtooth
+
+A bottleneck whose rate follows a sawtooth: it falls linearly from 80 Mbit/s to 10 Mbit/s over 1.9 s, jumps back to 80 Mbit/s, and repeats every 2 s (like a radio link that degrades and recovers).
+
+```mermaid
+flowchart LR
+    sender(["sender<br/>10.0.0.1"]):::host
+    ue(["ue<br/>10.0.9.1"]):::host
+    bs{{"bs"}}:::router
+    sender ---|"1 Gbit/s · 50 µs"| bs
+    bs -->|"80 Mbit/s · 15 ms<br/>queue 100 ms<br/>scheduled changes"| ue
+    ue -->|"20 Mbit/s · 15 ms<br/>queue 100 ms"| bs
+    classDef host fill:#e8f1fb,stroke:#3b6ea5,color:#1b2b3a
+    classDef router fill:#fdf3e1,stroke:#b07a1e,color:#3a2b10
+```
+
+Scheduled changes:
+
+| link or direction | event |
+|---|---|
+| `bs->ue` | `at 0: ramp rate 80mbit to 10mbit over 1900ms in 190 steps, 4 times every 2s` |
+
+Built-in traffic of this example:
+
+| flow | from | to | rate | payload | active |
+|---|---|---|---|---|---|
+| download | sender | ue | 30 Mbit/s | 1200 bytes | whole run |
+
+```
+gns check examples/sawtooth.toml
+gns run examples/sawtooth.toml --virtual --duration 8s --series target/sawtooth.csv
 ```

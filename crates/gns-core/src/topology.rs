@@ -7,6 +7,7 @@ use crate::params::{LinkOverrides, LinkParams};
 use crate::profiles::{self, Profile};
 use crate::rng::fnv1a;
 use crate::routing::{Edge, Prefix, Route, RouteOrigin, RoutingTable, shortest_paths};
+use crate::timeline::{Event, Target, Timeline};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
@@ -159,6 +160,8 @@ pub struct Topology {
     pub links: Vec<Link>,
     /// Routing table of each node.
     pub routes: Vec<RoutingTable>,
+    /// Scheduled changes of link directions.
+    pub timeline: Timeline,
     node_by_name: HashMap<String, NodeId>,
     addr_owner: HashMap<IpAddr, (NodeId, IfaceId)>,
 }
@@ -177,6 +180,28 @@ impl Topology {
     /// True if `ip` is an address of `node`.
     pub fn is_local(&self, node: NodeId, ip: IpAddr) -> bool {
         self.addr_owner.get(&ip).is_some_and(|(n, _)| *n == node)
+    }
+
+    /// Addresses of the node named `name`, in interface order (`None`: no
+    /// such node).
+    pub fn addrs_of(&self, name: &str) -> Option<Vec<IpAddr>> {
+        self.node_id(name).map(|n| self.node_addrs(n).collect())
+    }
+
+    /// First IPv4 address of the node named `name`.
+    pub fn ipv4_of(&self, name: &str) -> Option<std::net::Ipv4Addr> {
+        self.addrs_of(name)?.into_iter().find_map(|a| match a {
+            IpAddr::V4(v) => Some(v),
+            IpAddr::V6(_) => None,
+        })
+    }
+
+    /// First IPv6 address of the node named `name`.
+    pub fn ipv6_of(&self, name: &str) -> Option<std::net::Ipv6Addr> {
+        self.addrs_of(name)?.into_iter().find_map(|a| match a {
+            IpAddr::V6(v) => Some(v),
+            IpAddr::V4(_) => None,
+        })
     }
 
     /// All addresses of a node, in interface order.
@@ -335,6 +360,20 @@ impl Topology {
                 );
             }
         }
+        if !self.timeline.events().is_empty() {
+            let _ = writeln!(s, "\ntimeline:");
+            for (dirs, e) in self.timeline.events() {
+                let target = if dirs.len() == 2 && dirs[0] / 2 == dirs[1] / 2 {
+                    self.links[dirs[0] / 2].name.clone()
+                } else {
+                    dirs.iter()
+                        .map(|&d| self.dir_name(d))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let _ = writeln!(s, "  {target} {e}");
+            }
+        }
         let _ = writeln!(s, "\nroutes:");
         for (n, node) in self.nodes.iter().enumerate() {
             let _ = writeln!(s, "  {}:", node.name);
@@ -423,6 +462,7 @@ pub struct TopologyBuilder {
     nodes: Vec<NodeDef>,
     links: Vec<LinkDef>,
     routes: Vec<RouteDef>,
+    events: Vec<Event>,
 }
 
 /// Handle to set properties of a node being built.
@@ -583,6 +623,12 @@ impl TopologyBuilder {
             prefix,
             via,
         });
+        self
+    }
+
+    /// Schedules an event (design section 5, timeline).
+    pub fn event(&mut self, e: Event) -> &mut Self {
+        self.events.push(e);
         self
     }
 
@@ -977,14 +1023,55 @@ impl TopologyBuilder {
             });
         }
 
-        Ok(Topology {
+        let mut topo = Topology {
             settings: self.settings.clone(),
             nodes,
             interfaces,
             links,
             routes,
+            timeline: Timeline::default(),
             node_by_name,
             addr_owner,
-        })
+        };
+
+        // Timeline.
+        let mut resolved = Vec::with_capacity(self.events.len());
+        for (k, e) in self.events.iter().enumerate() {
+            let path = format!("event[{k}]");
+            let dirs = match &e.target {
+                Target::Link(name) => {
+                    let l = topo
+                        .links
+                        .iter()
+                        .position(|l| l.name == *name)
+                        .ok_or_else(|| {
+                            ConfigError::new(
+                                format!("{path}.link"),
+                                format!("unknown link '{name}'"),
+                            )
+                        })?;
+                    vec![2 * l, 2 * l + 1]
+                }
+                Target::Direction(name) => vec![topo.find_direction(name).ok_or_else(|| {
+                    ConfigError::new(
+                        format!("{path}.direction"),
+                        format!("unknown direction '{name}' (use \"from->to\" or \"<link>:a->b\")"),
+                    )
+                })?],
+            };
+            resolved.push((dirs, e.clone()));
+        }
+        let geo = |d: DirId| -> Result<u64, String> {
+            let (a, b) = (topo.dir_from(d), topo.dir_to(d));
+            match (topo.nodes[a].location, topo.nodes[b].location) {
+                (Some(x), Some(y)) => Ok(topo.settings.geo.delay_ns(x, y)),
+                _ => Err("delay = \"geo\" needs locations on both ends".into()),
+            }
+        };
+        let base = |d: DirId| topo.dir_params(d).clone();
+        let timeline = Timeline::build(&resolved, &base, &geo)
+            .map_err(|(k, m)| ConfigError::new(format!("event[{k}]"), m))?;
+        topo.timeline = timeline;
+        Ok(topo)
     }
 }

@@ -1,6 +1,8 @@
 //! Hand-off between threads: each worker has one inbox that producers
 //! (application threads and other workers) append batches to.
 
+use crate::observe::{CaptureTx, SamplingSpec};
+use gns_core::observe::FlowTable;
 use gns_core::stats::{DirectionStats, NodeStats};
 use gns_core::{LinkParams, Packet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +26,7 @@ pub(crate) struct WorkerReport {
     pub dirs: Vec<(usize, DirectionStats)>,
     pub nodes: Vec<NodeStats>,
     pub time: u64,
+    pub flows: Option<FlowTable>,
 }
 
 /// Control messages to a worker.
@@ -34,10 +37,32 @@ pub(crate) enum Control {
         params: Box<LinkParams>,
         done: Sender<()>,
     },
+    SetUp {
+        dir: usize,
+        up: bool,
+        done: Sender<()>,
+    },
     Report {
         reply: Sender<WorkerReport>,
         /// Include the histograms (false: counters only, for cheap polling).
         histograms: bool,
+        /// Include a copy of the flow table.
+        flows: bool,
+    },
+    /// Starts (`Some`) or stops (`None`) per-flow accounting.
+    Flows {
+        limit: Option<usize>,
+        done: Sender<()>,
+    },
+    /// Starts (`Some`) or stops (`None`) capturing.
+    Capture {
+        tx: Option<CaptureTx>,
+        done: Sender<()>,
+    },
+    /// Starts (`Some`) or stops (`None`) periodic sampling.
+    Sampling {
+        spec: Option<SamplingSpec>,
+        done: Sender<()>,
     },
 }
 
@@ -51,6 +76,10 @@ pub(crate) struct Inbox {
     pending: AtomicBool,
     /// Set by the worker while parked.
     sleeping: AtomicBool,
+    /// Set (under the control lock) when the worker has failed; control
+    /// messages are dropped from then on, so that their reply channels
+    /// close instead of waiting for an answer that never comes.
+    dead: AtomicBool,
     thread: OnceLock<Thread>,
     capacity: usize,
 }
@@ -63,6 +92,7 @@ impl Inbox {
             len: AtomicUsize::new(0),
             pending: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
             thread: OnceLock::new(),
             capacity,
         }
@@ -103,9 +133,22 @@ impl Inbox {
     }
 
     pub fn push_control(&self, c: Control) {
-        self.control.lock().expect("control lock").push(c);
+        {
+            let mut q = self.control.lock().unwrap_or_else(|e| e.into_inner());
+            if self.dead.load(Ordering::SeqCst) {
+                return; // dropping `c` closes its reply channel
+            }
+            q.push(c);
+        }
         self.pending.store(true, Ordering::SeqCst);
         self.wake();
+    }
+
+    /// Marks the worker as failed and drops its pending control messages.
+    pub fn mark_dead(&self) {
+        let mut q = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        self.dead.store(true, Ordering::SeqCst);
+        q.clear();
     }
 
     /// Wakes the worker if it is parked (or about to park).
@@ -132,7 +175,7 @@ impl Inbox {
             std::mem::swap(&mut *q, out);
             self.len.store(0, Ordering::Relaxed);
         }
-        let mut c = self.control.lock().expect("control lock");
+        let mut c = self.control.lock().unwrap_or_else(|e| e.into_inner());
         if !c.is_empty() {
             control.append(&mut c);
         }
@@ -149,5 +192,108 @@ impl Inbox {
             std::thread::park_timeout(d);
         }
         self.sleeping.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use gns_core::HeaderSizes;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn hand(id: u64) -> Hand {
+        let mut p = Packet::udp(
+            "10.0.0.1:1".parse().unwrap(),
+            "10.0.0.2:2".parse().unwrap(),
+            Bytes::new(),
+            &HeaderSizes::default(),
+            0,
+        );
+        p.id = id;
+        Hand {
+            dir: 0,
+            at: 0,
+            packet: p,
+        }
+    }
+
+    #[test]
+    fn partial_fill_leaves_the_rest() {
+        let inbox = Inbox::new(3);
+        let mut b: Vec<Hand> = (0..5).map(hand).collect();
+        inbox.push_batch(&mut b);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].packet.id, 3);
+        let (mut out, mut c) = (Vec::new(), Vec::new());
+        inbox.take(&mut out, &mut c);
+        assert_eq!(
+            out.iter().map(|h| h.packet.id).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(inbox.len(), 0);
+    }
+
+    /// Producers and a consumer that parks whenever nothing is pending,
+    /// with a park timeout far longer than any wake-up should take: a lost
+    /// wake-up shows as a stall. Every item must arrive, in order per
+    /// producer, and no batch may wait anywhere near the park timeout.
+    #[test]
+    fn no_lost_wakeups_under_contention() {
+        const PRODUCERS: u64 = 4;
+        const BATCHES: u64 = 5_000;
+        let inbox = Arc::new(Inbox::new(1 << 20));
+        let consumer = {
+            let inbox = inbox.clone();
+            std::thread::spawn(move || {
+                inbox.set_thread(std::thread::current());
+                let mut next = [0u64; PRODUCERS as usize];
+                let (mut out, mut c) = (Vec::new(), Vec::new());
+                let mut got = 0;
+                let mut stalls = 0;
+                let mut parks = 0u64;
+                while got < PRODUCERS * BATCHES * 3 {
+                    if inbox.has_pending() {
+                        inbox.take(&mut out, &mut c);
+                        for h in out.drain(..) {
+                            let p = (h.packet.id >> 32) as usize;
+                            assert_eq!(h.packet.id & 0xFFFF_FFFF, next[p], "order of producer {p}");
+                            next[p] += 1;
+                            got += 1;
+                        }
+                        continue;
+                    }
+                    let t = Instant::now();
+                    parks += 1;
+                    inbox.park(Duration::from_secs(2), &AtomicBool::new(false));
+                    if t.elapsed() > Duration::from_millis(1500) && got < PRODUCERS * BATCHES * 3 {
+                        stalls += 1;
+                    }
+                }
+                (stalls, parks)
+            })
+        };
+        std::thread::scope(|s| {
+            for p in 0..PRODUCERS {
+                let inbox = &inbox;
+                s.spawn(move || {
+                    for k in 0..BATCHES {
+                        let mut b: Vec<Hand> =
+                            (0..3).map(|i| hand((p << 32) | (k * 3 + i))).collect();
+                        inbox.push_batch(&mut b);
+                        assert!(b.is_empty());
+                        if k % 16 == 0 {
+                            // Let the consumer run dry and park.
+                            std::thread::sleep(Duration::from_micros(20));
+                        }
+                    }
+                });
+            }
+        });
+        let (stalls, parks) = consumer.join().unwrap();
+        assert_eq!(stalls, 0, "a parked consumer missed a wake-up");
+        // The protocol was exercised: the consumer parked many times.
+        assert!(parks > 100, "only {parks} parks");
     }
 }

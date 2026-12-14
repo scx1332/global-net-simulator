@@ -6,16 +6,90 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 
-/// Receives packets at capture points. A capture point is a link direction;
-/// the hook is called when the direction releases a packet at the far end,
-/// with the modelled arrival time.
+/// Where packets are captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapturePoint {
+    /// A link direction: packets as released at its far end.
+    Direction(crate::topology::DirId),
+    /// A host: packets it sends and packets that arrive at it.
+    Host(crate::topology::NodeId),
+}
+
+impl CapturePoint {
+    /// Number passed as `point` to [`CaptureSink`]: the direction id, or
+    /// the number of directions plus the node id.
+    pub fn id(self, directions: usize) -> usize {
+        match self {
+            CapturePoint::Direction(d) => d,
+            CapturePoint::Host(n) => directions + n,
+        }
+    }
+
+    /// Parses `"a->b"`, `"<link>:a->b"` (directions) or a host name.
+    pub fn parse(topo: &crate::topology::Topology, s: &str) -> Result<CapturePoint, String> {
+        if let Some(d) = topo.find_direction(s) {
+            return Ok(CapturePoint::Direction(d));
+        }
+        match topo.node_id(s) {
+            Some(n) if topo.nodes[n].kind == crate::topology::NodeKind::Host => {
+                Ok(CapturePoint::Host(n))
+            }
+            Some(_) => Err(format!(
+                "'{s}' is a router; capture on its link directions (\"{s}->next\")"
+            )),
+            None => Err(format!("no direction or host named '{s}'")),
+        }
+    }
+
+    /// Display name: the direction name or the host name.
+    pub fn name(self, topo: &crate::topology::Topology) -> String {
+        match self {
+            CapturePoint::Direction(d) => topo.dir_name(d),
+            CapturePoint::Host(n) => topo.nodes[n].name.clone(),
+        }
+    }
+}
+
+/// Direction of a packet at a host capture point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureDirection {
+    /// Released by a link direction at its far end (direction points).
+    Release,
+    /// Sent by the host (host points, at the send time).
+    Outbound,
+    /// Received by the host (host points, at the arrival time).
+    Inbound,
+}
+
+/// Receives packets at capture points (design section 13). A capture point
+/// is a link direction (packets as they are released at the far end, with
+/// the modelled arrival time) or a host (packets it sends, at the send
+/// time, and packets that arrive at it, at the arrival time).
 pub trait CaptureSink: Send {
     /// One captured packet. `point` identifies the capture point and `name`
     /// describes it (for example `"alice->r1"`).
     fn capture(&mut self, point: usize, name: &str, time: u64, packet: &Packet);
+    /// One captured packet with its direction; the default forwards to
+    /// [`capture`](Self::capture).
+    fn capture_directed(
+        &mut self,
+        point: usize,
+        name: &str,
+        time: u64,
+        packet: &Packet,
+        direction: CaptureDirection,
+    ) {
+        let _ = direction;
+        self.capture(point, name, time, packet);
+    }
     /// Flushes buffered output.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+    /// Packets the sink chose not to write (for example beyond a size
+    /// limit).
+    fn packets_skipped(&self) -> u64 {
+        0
     }
 }
 
@@ -30,6 +104,12 @@ pub struct PcapngWriter<W: Write> {
     interfaces: HashMap<usize, u32>,
     error: Option<io::Error>,
     written: u64,
+    /// Bytes of packet data kept per packet (0: all).
+    snaplen: u32,
+    /// Largest output size in bytes (0: unlimited).
+    limit: u64,
+    bytes: u64,
+    skipped: u64,
 }
 
 fn push_option(buf: &mut Vec<u8>, code: u16, value: &[u8]) {
@@ -165,7 +245,34 @@ impl<W: Write> PcapngWriter<W> {
             interfaces: HashMap::new(),
             error: None,
             written: 0,
+            snaplen: 0,
+            limit: 0,
+            bytes: 12 + body.len() as u64,
+            skipped: 0,
         })
+    }
+
+    /// Keeps at most `bytes` bytes of each packet (IP header included);
+    /// 0 keeps everything. Takes effect for interfaces not yet written.
+    pub fn set_snaplen(&mut self, bytes: u32) {
+        self.snaplen = bytes;
+    }
+
+    /// Stops writing packets once the output would exceed `bytes` (0: no
+    /// limit). Packets not written are counted by
+    /// [`packets_skipped`](Self::packets_skipped).
+    pub fn set_limit(&mut self, bytes: u64) {
+        self.limit = bytes;
+    }
+
+    /// Packets not written because of the size limit.
+    pub fn packets_skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// Bytes written so far.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes
     }
 
     fn interface(&mut self, point: usize, name: &str) -> io::Result<u32> {
@@ -176,11 +283,12 @@ impl<W: Write> PcapngWriter<W> {
         let mut body = Vec::new();
         body.extend_from_slice(&LINKTYPE_RAW.to_le_bytes());
         body.extend_from_slice(&0u16.to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes()); // no snap length limit
+        body.extend_from_slice(&self.snaplen.to_le_bytes()); // 0: no limit
         push_option(&mut body, 2, name.as_bytes()); // if_name
         push_option(&mut body, 9, &[9]); // if_tsresol: 10^-9 s
         push_option(&mut body, 0, &[]);
         write_block(&mut self.out, 1, &body)?;
+        self.bytes += 12 + body.len() as u64;
         self.interfaces.insert(point, id);
         Ok(id)
     }
@@ -193,19 +301,57 @@ impl<W: Write> PcapngWriter<W> {
         time: u64,
         packet: &Packet,
     ) -> io::Result<()> {
-        let iface = self.interface(point, name)?;
+        self.write_directed(point, name, time, packet, CaptureDirection::Release)
+    }
+
+    /// Writes one packet with its direction (recorded in the `epb_flags`
+    /// option for host points).
+    pub fn write_directed(
+        &mut self,
+        point: usize,
+        name: &str,
+        time: u64,
+        packet: &Packet,
+        direction: CaptureDirection,
+    ) -> io::Result<()> {
         let data = synthesize_ip(packet);
-        let mut body = Vec::with_capacity(20 + data.len() + 3);
+        let kept = if self.snaplen > 0 {
+            data.len().min(self.snaplen as usize)
+        } else {
+            data.len()
+        };
+        let flags = match direction {
+            CaptureDirection::Release => 0u32,
+            CaptureDirection::Inbound => 1,
+            CaptureDirection::Outbound => 2,
+        };
+        let block = 12 + 20 + kept.next_multiple_of(4) as u64 + if flags != 0 { 12 } else { 0 };
+        let idb = if self.interfaces.contains_key(&point) {
+            0
+        } else {
+            40 + name.len().next_multiple_of(4) as u64
+        };
+        if self.limit > 0 && self.bytes + block + idb > self.limit {
+            self.skipped += 1;
+            return Ok(());
+        }
+        let iface = self.interface(point, name)?;
+        let mut body = Vec::with_capacity(20 + kept + 16);
         body.extend_from_slice(&iface.to_le_bytes());
         body.extend_from_slice(&((time >> 32) as u32).to_le_bytes());
         body.extend_from_slice(&(time as u32).to_le_bytes());
+        body.extend_from_slice(&(kept as u32).to_le_bytes());
         body.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        body.extend_from_slice(&data);
+        body.extend_from_slice(&data[..kept]);
         while !body.len().is_multiple_of(4) {
             body.push(0);
         }
+        if flags != 0 {
+            push_option(&mut body, 2, &flags.to_le_bytes()); // epb_flags
+            push_option(&mut body, 0, &[]);
+        }
         write_block(&mut self.out, 6, &body)?;
+        self.bytes += 12 + body.len() as u64;
         self.written += 1;
         Ok(())
     }
@@ -228,16 +374,34 @@ impl<W: Write> PcapngWriter<W> {
 
 impl<W: Write + Send> CaptureSink for PcapngWriter<W> {
     fn capture(&mut self, point: usize, name: &str, time: u64, packet: &Packet) {
+        self.capture_directed(point, name, time, packet, CaptureDirection::Release);
+    }
+
+    fn capture_directed(
+        &mut self,
+        point: usize,
+        name: &str,
+        time: u64,
+        packet: &Packet,
+        direction: CaptureDirection,
+    ) {
         if self.error.is_some() {
             return;
         }
-        if let Err(e) = self.write_packet(point, name, time, packet) {
+        if let Err(e) = self.write_directed(point, name, time, packet, direction) {
             self.error = Some(e);
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
         self.out.flush()
+    }
+
+    fn packets_skipped(&self) -> u64 {
+        self.skipped
     }
 }
 
@@ -318,5 +482,27 @@ mod tests {
         }
         assert_eq!(off, buf.len());
         assert_eq!(types, [0x0A0D_0D0A, 1, 6, 6, 1, 6]);
+    }
+
+    #[test]
+    fn snaplen_and_size_limit() {
+        let mut w = PcapngWriter::new(Vec::new()).unwrap();
+        w.set_snaplen(28);
+        let p = pkt("10.0.0.1:1", "10.0.0.2:2", b"0123456789");
+        w.write_directed(0, "h", 5, &p, CaptureDirection::Outbound)
+            .unwrap();
+        let after_one = w.bytes_written();
+        w.set_limit(after_one + 10);
+        w.write_packet(0, "h", 6, &p).unwrap();
+        assert_eq!(w.packets_written(), 1);
+        assert_eq!(w.packets_skipped(), 1);
+        let buf = w.into_inner();
+        assert_eq!(buf.len() as u64, after_one);
+        // The EPB after SHB and IDB: captured length 28, original 38.
+        let shb = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+        let idb = u32::from_le_bytes(buf[shb + 4..shb + 8].try_into().unwrap()) as usize;
+        let epb = &buf[shb + idb..];
+        assert_eq!(u32::from_le_bytes(epb[20..24].try_into().unwrap()), 28);
+        assert_eq!(u32::from_le_bytes(epb[24..28].try_into().unwrap()), 38);
     }
 }

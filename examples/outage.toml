@@ -1,0 +1,64 @@
+# A link that goes down for 2 seconds.
+#
+#   alice --(lan)-- edge ==(50 Mbit/s, 30 ms)== core --(lan)-- bob
+#
+# At 1.5 s the edge--core link goes down in both directions for 2 s: the
+# packets queued on it and those still in propagation are dropped
+# (reason "link_down"), and every packet offered while it is down is
+# dropped too. Routes are not recomputed (there is no other path here
+# anyway). At 3.5 s the link comes back with an empty queue.
+#
+#   gns check examples/outage.toml
+#   gns run examples/outage.toml --virtual --duration 5s --links
+
+[simulation]
+seed = 5
+
+[[host]]
+name = "alice"
+ip = "10.0.1.1"
+
+[[host]]
+name = "bob"
+ip = "10.0.2.1"
+
+[[router]]
+name = "edge"
+
+[[router]]
+name = "core"
+
+[[link]]
+a = "alice"
+b = "edge"
+profile = "lan"
+
+[[link]]
+a = "edge"
+b = "core"
+rate = "50mbit"
+delay = "30ms"
+queue = "100ms"
+
+[[link]]
+a = "core"
+b = "bob"
+profile = "lan"
+
+[[event]]
+at = "1.5s"
+link = "edge--core"
+down = "2s"
+
+[[flow]]
+name = "alice->bob"
+from = "alice"
+to = "bob"
+rate = "10mbit"
+
+[[flow]]
+name = "bob->alice"
+from = "bob"
+to = "alice"
+rate = "1mbit"
+size = 200

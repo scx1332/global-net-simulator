@@ -1,6 +1,7 @@
 //! Text tables for flow reports and link statistics.
 
 use gns_core::Snapshot;
+use gns_core::observe::{FlowStats, FlowTable};
 use gns_core::stats::HistogramSummary;
 use gns_core::traffic::FlowReport;
 
@@ -140,6 +141,43 @@ pub fn links(s: &Snapshot, real_time: bool) -> String {
         .collect();
     if !node_drops.is_empty() {
         out.push_str(&format!("node drops: {}\n", node_drops.join("; ")));
+    }
+    out
+}
+
+/// Per-flow (5-tuple) table from flow accounting.
+pub fn flow_table(t: &FlowTable) -> String {
+    let mut out = format!(
+        "{:<44} {:>9} {:>9} {:>8} {:>23} {:>22}\n",
+        "flow (src -> dst)",
+        "sent",
+        "delivered",
+        "dropped",
+        "delay min/mean/max ms",
+        "drop reasons"
+    );
+    let row = |name: &str, s: &FlowStats| -> String {
+        let reasons: Vec<String> = s.drops.iter().map(|(r, n)| format!("{r}={n}")).collect();
+        format!(
+            "{:<44} {:>9} {:>9} {:>8} {:>23} {:>22}\n",
+            truncate(name, 44),
+            s.sent_packets,
+            s.delivered_packets,
+            s.drops.total(),
+            format!(
+                "{}/{}/{}",
+                ms(s.delay_min),
+                ms(s.delay_mean()),
+                ms(s.delay_max)
+            ),
+            reasons.join(","),
+        )
+    };
+    for e in t.entries() {
+        out.push_str(&row(&format!("{} -> {}", e.src, e.dst), &e.stats));
+    }
+    if t.other().sent_packets + t.other().delivered_packets + t.other().drops.total() > 0 {
+        out.push_str(&row("(flows beyond the table limit)", t.other()));
     }
     out
 }

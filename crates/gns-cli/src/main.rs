@@ -1,8 +1,10 @@
 //! `gns`: command line tool of the global-net-simulator.
 
 mod bench;
+mod diagram;
 mod report;
 mod run;
+mod validate;
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -23,6 +25,15 @@ enum Command {
         /// Topology file (TOML).
         file: PathBuf,
     },
+    /// Print a topology as a diagram (Mermaid flowchart or Graphviz DOT)
+    /// with the resolved parameters of every link.
+    Diagram {
+        /// Topology file (TOML).
+        file: PathBuf,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = diagram::Format::Mermaid)]
+        format: diagram::Format,
+    },
     /// Run traffic through a topology in real time (default) or virtual time.
     Run(run::RunArgs),
     /// Measure the simulator's own throughput ceiling and timing accuracy.
@@ -30,6 +41,9 @@ enum Command {
         #[command(subcommand)]
         which: bench::BenchCommand,
     },
+    /// Check the model against closed-form results and the real-time
+    /// driver against virtual time (see docs/validation.md).
+    Validate(validate::ValidateArgs),
     /// List the built-in link profiles.
     Profiles,
 }
@@ -38,8 +52,10 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Check { file } => check(&file),
+        Command::Diagram { file, format } => diagram::diagram(&file, format),
         Command::Run(args) => run::run(args),
         Command::Bench { which } => bench::bench(which),
+        Command::Validate(args) => validate::validate(args),
         Command::Profiles => {
             profiles();
             Ok(())

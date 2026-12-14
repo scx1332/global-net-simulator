@@ -9,8 +9,9 @@ use crate::packet::HeaderSizes;
 use crate::params::LinkOverrides;
 use crate::profiles::Profile;
 use crate::routing::Prefix;
+use crate::timeline::{Event, EventAction, Target, parse_ramp};
 use crate::topology::{ConfigError, Topology, TopologyBuilder, Via};
-use crate::traffic::{FlowRate, FlowSpec};
+use crate::traffic::{Arrivals, FlowRate, FlowSpec, Sizes};
 use crate::units::{DurationValue, Rate};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -50,6 +51,8 @@ struct FileSchema {
     route: Vec<RouteSection>,
     #[serde(default)]
     flow: Vec<FlowSection>,
+    #[serde(default)]
+    event: Vec<toml::Table>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +132,10 @@ struct FlowSection {
     duration: Option<DurationValue>,
     port: Option<u16>,
     ipv6: Option<bool>,
+    arrivals: Option<String>,
+    on: Option<DurationValue>,
+    off: Option<DurationValue>,
+    sizes: Option<String>,
 }
 
 fn parse_ips(v: Option<OneOrMany>, path: &str) -> Result<Vec<IpAddr>, ConfigError> {
@@ -211,6 +218,166 @@ fn parse_endpoint(
     match ep {
         Endpoint::Name(n) => Ok((n, vec![])),
         Endpoint::Table(e) => Ok((e.node, parse_ips(e.ip, &format!("{p}.ip"))?)),
+    }
+}
+
+fn take_duration(t: &mut toml::Table, key: &str, path: &str) -> Result<Option<u64>, ConfigError> {
+    match take_string(t, key, path)? {
+        None => Ok(None),
+        Some(s) => crate::units::parse_duration(&s)
+            .map(Some)
+            .map_err(|e| ConfigError::new(format!("{path}.{key}"), e)),
+    }
+}
+
+/// Default ramp step length when `steps` is not given.
+const RAMP_STEP: u64 = 10_000_000;
+/// Largest number of ramp steps.
+const MAX_RAMP_STEPS: u64 = 100_000;
+
+fn parse_event(table: &toml::Table, path: &str) -> Result<Event, ConfigError> {
+    let mut t = table.clone();
+    let at =
+        take_duration(&mut t, "at", path)?.ok_or_else(|| ConfigError::new(path, "missing 'at'"))?;
+    let target = match (
+        take_string(&mut t, "link", path)?,
+        take_string(&mut t, "direction", path)?,
+    ) {
+        (Some(l), None) => Target::Link(l),
+        (None, Some(d)) => Target::Direction(d),
+        _ => {
+            return Err(ConfigError::new(
+                path,
+                "give exactly one of 'link' and 'direction'",
+            ));
+        }
+    };
+    let repeat = match t.remove("repeat") {
+        None => 1,
+        Some(toml::Value::Integer(n)) if (1..=1_000_000).contains(&n) => n as u32,
+        Some(_) => {
+            return Err(ConfigError::new(
+                format!("{path}.repeat"),
+                "expected an integer within 1..1000000",
+            ));
+        }
+    };
+    let every = take_duration(&mut t, "every", path)?.unwrap_or(0);
+    let duration = take_duration(&mut t, "duration", path)?;
+    let steps = match t.remove("steps") {
+        None => None,
+        Some(toml::Value::Integer(n)) if (1..=MAX_RAMP_STEPS as i64).contains(&n) => Some(n as u32),
+        Some(_) => {
+            return Err(ConfigError::new(
+                format!("{path}.steps"),
+                format!("expected an integer within 1..{MAX_RAMP_STEPS}"),
+            ));
+        }
+    };
+    let set = take_table(&mut t, "set", path)?;
+    let ramp = take_table(&mut t, "ramp", path)?;
+    let down = t.remove("down");
+    let up = t.remove("up");
+    if let Some(k) = t.keys().next() {
+        return Err(ConfigError::new(
+            format!("{path}.{k}"),
+            format!("unknown event key '{k}'"),
+        ));
+    }
+    let actions =
+        set.is_some() as u8 + ramp.is_some() as u8 + down.is_some() as u8 + up.is_some() as u8;
+    if actions != 1 {
+        return Err(ConfigError::new(
+            path,
+            "give exactly one of 'set', 'ramp', 'down' and 'up'",
+        ));
+    }
+    let no_duration = |what: &str| -> Result<(), ConfigError> {
+        if duration.is_some() || steps.is_some() {
+            Err(ConfigError::new(
+                path,
+                format!("'duration' and 'steps' belong to 'ramp', not '{what}'"),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let action = if let Some(x) = set {
+        no_duration("set")?;
+        EventAction::Set(parse_overrides(&x, &format!("{path}.set"))?)
+    } else if let Some(x) = ramp {
+        let ramp = parse_ramp(&x).map_err(|e| ConfigError::new(path, e))?;
+        let duration = duration.ok_or_else(|| ConfigError::new(path, "a ramp needs 'duration'"))?;
+        let steps =
+            steps.unwrap_or_else(|| duration.div_ceil(RAMP_STEP).clamp(1, MAX_RAMP_STEPS) as u32);
+        EventAction::Ramp {
+            ramp,
+            duration,
+            steps,
+        }
+    } else if let Some(v) = down {
+        if steps.is_some() {
+            return Err(ConfigError::new(path, "'steps' belongs to 'ramp'"));
+        }
+        if duration.is_some() {
+            return Err(ConfigError::new(
+                path,
+                "give the outage length as down = \"2s\"",
+            ));
+        }
+        let duration = match v {
+            toml::Value::Boolean(true) => None,
+            toml::Value::String(s) => Some(
+                crate::units::parse_duration(&s)
+                    .map_err(|e| ConfigError::new(format!("{path}.down"), e))?,
+            ),
+            _ => {
+                return Err(ConfigError::new(
+                    format!("{path}.down"),
+                    "expected true or a duration",
+                ));
+            }
+        };
+        EventAction::Down { duration }
+    } else {
+        no_duration("up")?;
+        if up != Some(toml::Value::Boolean(true)) {
+            return Err(ConfigError::new(format!("{path}.up"), "expected true"));
+        }
+        EventAction::Up
+    };
+    Ok(Event {
+        at,
+        target,
+        action,
+        repeat,
+        every,
+    })
+}
+
+/// Parses the arrival pattern of a flow: `"paced"`, `"poisson"` or
+/// `"on_off"` (which needs the mean on and off periods).
+pub fn parse_arrivals(s: &str, on: Option<u64>, off: Option<u64>) -> Result<Arrivals, String> {
+    match (s.trim(), on, off) {
+        ("paced", None, None) => Ok(Arrivals::Paced),
+        ("poisson", None, None) => Ok(Arrivals::Poisson),
+        ("on_off" | "on-off", Some(on), Some(off)) => Ok(Arrivals::OnOff { on, off }),
+        ("on_off" | "on-off", _, _) => Err("on_off needs 'on' and 'off' durations".into()),
+        ("paced" | "poisson", _, _) => Err("'on' and 'off' belong to on_off arrivals".into()),
+        (other, _, _) => Err(format!(
+            "unknown arrivals '{other}' (use paced, poisson or on_off)"
+        )),
+    }
+}
+
+/// Parses a payload size distribution: `"fixed"` or `"exponential"`.
+pub fn parse_sizes(s: &str) -> Result<Sizes, String> {
+    match s.trim() {
+        "fixed" => Ok(Sizes::Fixed),
+        "exponential" | "exp" => Ok(Sizes::Exponential),
+        other => Err(format!(
+            "unknown sizes '{other}' (use fixed or exponential)"
+        )),
     }
 }
 
@@ -346,6 +513,9 @@ pub fn parse_config(src: &str) -> Result<Config, ConfigError> {
         };
         b.route(&r.node, prefix, via);
     }
+    for (i, t) in file.event.iter().enumerate() {
+        b.event(parse_event(t, &format!("event[{i}]"))?);
+    }
     let mut flows = Vec::new();
     for (i, f) in file.flow.iter().enumerate() {
         let path = format!("flow[{i}]");
@@ -364,6 +534,21 @@ pub fn parse_config(src: &str) -> Result<Config, ConfigError> {
             duration: f.duration.map(|d| d.0),
             port: f.port.unwrap_or(0),
             ipv6: f.ipv6.unwrap_or(false),
+            arrivals: match (&f.arrivals, f.on, f.off) {
+                (None, None, None) => Arrivals::Paced,
+                (a, on, off) => parse_arrivals(
+                    a.as_deref().unwrap_or("on_off"),
+                    on.map(|d| d.0),
+                    off.map(|d| d.0),
+                )
+                .map_err(|e| ConfigError::new(format!("{path}.arrivals"), e))?,
+            },
+            sizes: match &f.sizes {
+                None => Sizes::Fixed,
+                Some(s) => {
+                    parse_sizes(s).map_err(|e| ConfigError::new(format!("{path}.sizes"), e))?
+                }
+            },
         };
         spec.validate().map_err(|e| ConfigError::new(&path, e))?;
         flows.push(spec);

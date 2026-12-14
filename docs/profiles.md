@@ -9,8 +9,20 @@ Conventions:
 
 * Delays are one way, per direction. A round trip over a profile is twice
   the delay plus serialization and queueing.
-* Rates are serialization rates of the frame (IP packet plus `overhead`,
-  design section 4).
+* Rates are serialization rates of the frame: the IP packet (payload, UDP
+  and IP headers) plus `overhead` (design section 4). With `overhead = 0` a
+  link of rate R carries R bit/s of IP packets, about 2.5 % more UDP payload
+  (1200-byte datagrams over IPv4) than an Ethernet link of the same nominal
+  rate, whose rate also covers 38 bytes of framing per packet.
+* Ethernet framing (`overhead = 38`: preamble and start delimiter 8, header
+  14, FCS 4, inter-frame gap 12) is set only where the profile is an
+  Ethernet link whose nominal rate is the line rate: `lan` and
+  `datacenter`. The other profiles do not set it: their rate is the capacity
+  available to IP traffic on a path or access line, not a line rate
+  (`metro-fibre`, `transatlantic`, `transpacific`), or the access technology
+  has its own framing that 38 bytes would not describe (`dsl`, `cable`,
+  `lte`, `3g`, `geo-satellite`, `wifi-bad`). Set `overhead` on a link to
+  count framing where it matters.
 * Access profiles (`dsl`, `cable`, `lte`, `3g`, `geo-satellite`) are
   asymmetric: endpoint `a` is the subscriber, `a->b` the uplink.
 * Parameters not listed keep the built-in defaults: rate unlimited, no

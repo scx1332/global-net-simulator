@@ -1,0 +1,90 @@
+# Flow queueing with CoDel on a shared bottleneck.
+#
+#   bulk  --(lan)--\                                    /--(lan)-- sink
+#                   +-- gw ==(100 Mbit/s, 10 ms)== isp -+
+#   voice --(lan)--/      fq_codel, 1000 packets        \--(lan)-- peer
+#
+# The bulk flow offers 130 Mbit/s of UDP into a 100 Mbit/s bottleneck and
+# does not slow down when it loses packets, so its queue stays at the
+# 1000-packet limit whatever the discipline: CoDel raises its drop rate
+# only gradually (the n-th drop of a dropping period comes interval/sqrt(n)
+# after the previous one) and relies on senders that back off. What
+# FQ-CoDel (RFC 8290) changes here is isolation: the voice flow has its own
+# queue, served first while it is sparse, so it sees the 10 ms path delay
+# and no loss. With drop_tail or codel both flows share one queue: voice
+# waits about 108 ms behind the bulk packets, and the full queue drops about
+# half of its packets. ECN-capable packets are marked instead of dropped.
+#
+#   gns check examples/fq-codel.toml
+#   gns run examples/fq-codel.toml --virtual --links
+#
+# Replace qdisc = "fq_codel" with "drop_tail" or "codel" to compare.
+# Overflow drops in fq_codel take the oldest packet of the longest flow
+# queue, so the bulk packets that get through waited less (about 86 ms)
+# than behind a tail-drop queue.
+
+[simulation]
+seed = 13
+
+[[host]]
+name = "bulk"
+ip = "10.0.1.1"
+
+[[host]]
+name = "voice"
+ip = "10.0.1.2"
+
+[[host]]
+name = "sink"
+ip = "10.0.2.1"
+
+[[host]]
+name = "peer"
+ip = "10.0.2.2"
+
+[[router]]
+name = "gw"
+
+[[router]]
+name = "isp"
+
+[[link]]
+a = "bulk"
+b = "gw"
+profile = "lan"
+
+[[link]]
+a = "voice"
+b = "gw"
+profile = "lan"
+
+[[link]]
+a = "gw"
+b = "isp"
+rate = "100mbit"
+delay = "10ms"
+queue = "1000p"
+qdisc = "fq_codel"
+
+[[link]]
+a = "isp"
+b = "sink"
+profile = "lan"
+
+[[link]]
+a = "isp"
+b = "peer"
+profile = "lan"
+
+[[flow]]
+name = "bulk"
+from = "bulk"
+to = "sink"
+rate = "130mbit"
+
+[[flow]]
+name = "voice"
+from = "voice"
+to = "peer"
+rate = "200kbit"
+size = 160

@@ -1,6 +1,7 @@
 //! Parameters of a link direction, selection models, jitter, and partial
 //! overrides used by profiles, the configuration file and the builder.
 
+use crate::qdisc::QueueDiscipline;
 use crate::units::{
     DurationValue, PercentValue, QueueLimit, QueueLimitValue, Rate, RateValue, SizeValue,
     format_duration, format_percent, format_size, parse_duration, parse_percent,
@@ -305,6 +306,18 @@ impl<'de> Deserialize<'de> for DelaySpec {
 
 /// Default MTU (bytes of IP packet).
 pub const DEFAULT_MTU: u32 = 1500;
+/// Largest MTU accepted (the largest IPv4 packet).
+pub const MAX_MTU: u32 = 65_535;
+/// Largest duration accepted for a delay, jitter amplitude, reorder
+/// hold-back, time queue limit or CoDel parameter: one day. Bounding them
+/// keeps every time computation of a run far from `u64` overflow.
+pub const MAX_DURATION: u64 = 86_400 * 1_000_000_000;
+
+/// Converts a `Duration` to nanoseconds, saturating at `u64::MAX` (values
+/// that large are then rejected by validation).
+pub fn duration_ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
 /// Default reorder hold-back.
 pub const DEFAULT_REORDER_DELAY: u64 = 1_000_000;
 /// Default safety bound of frame bytes in propagation per direction.
@@ -317,9 +330,16 @@ pub struct LinkParams {
     pub delay: u64,
     /// Jitter added to the delay.
     pub jitter: Jitter,
-    /// Serialization rate.
+    /// Serialization rate of frames: the IP packet (payload, UDP and IP
+    /// headers) plus `overhead`. With `overhead` 0 no link-layer framing is
+    /// counted, so a 1 Gbit/s link carries 1 Gbit/s of IP packets, about
+    /// 2.5 % more UDP payload (1200-byte datagrams, IPv4) than 1 Gbit/s
+    /// Ethernet; set `overhead` to 38 to model Ethernet's line rate.
     pub rate: Rate,
-    /// Bytes added to every frame for rate and byte-queue accounting.
+    /// Link-layer bytes added to every IP packet for serialization, token
+    /// bucket and byte-queue accounting (default 0; Ethernet: 38 =
+    /// preamble 8, header 14, FCS 4, inter-frame gap 12). Not part of the
+    /// MTU check.
     pub overhead: u32,
     /// Egress queue limit.
     pub queue: QueueLimit,
@@ -339,6 +359,11 @@ pub struct LinkParams {
     pub max_in_flight: u64,
     /// Routing cost; `None` means `1 + delay in microseconds`.
     pub cost: Option<u64>,
+    /// Queue discipline of the egress queue.
+    pub qdisc: QueueDiscipline,
+    /// Token bucket depth in bytes (tbf's `burst`); 0 means no bucket: every
+    /// frame is serialized at exactly `rate`.
+    pub burst: u64,
 }
 
 impl Default for LinkParams {
@@ -357,6 +382,8 @@ impl Default for LinkParams {
             reorder_delay: DEFAULT_REORDER_DELAY,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             cost: None,
+            qdisc: QueueDiscipline::DropTail,
+            burst: 0,
         }
     }
 }
@@ -376,6 +403,11 @@ impl LinkParams {
         self.delay.saturating_sub(spread)
     }
 
+    /// Largest frame (an MTU-sized IP packet plus overhead).
+    pub fn max_frame(&self) -> u64 {
+        self.mtu as u64 + self.overhead as u64
+    }
+
     /// Checks the internal consistency of the parameters.
     pub fn validate(&self) -> Result<(), String> {
         if !(0.0..1.0).contains(&self.jitter.correlation) {
@@ -384,6 +416,39 @@ impl LinkParams {
         if self.mtu < 68 {
             return Err(format!("mtu {} is below the IPv4 minimum of 68", self.mtu));
         }
+        if self.mtu > MAX_MTU {
+            return Err(format!("mtu {} exceeds {MAX_MTU}", self.mtu));
+        }
+        for (name, v) in [
+            ("delay", self.delay),
+            ("jitter", self.jitter.amount),
+            ("reorder_delay", self.reorder_delay),
+        ] {
+            if v > MAX_DURATION {
+                return Err(format!("{name} {} exceeds one day", format_duration(v)));
+            }
+        }
+        if let QueueLimit::Time(t) = self.queue
+            && t > MAX_DURATION
+        {
+            return Err(format!(
+                "queue time limit {} exceeds one day",
+                format_duration(t)
+            ));
+        }
+        if self.burst > 0 {
+            if self.rate == Rate::Unlimited {
+                return Err("burst needs a finite rate".into());
+            }
+            if self.burst < self.max_frame() {
+                return Err(format!(
+                    "burst {} is smaller than one maximum-size frame ({} bytes: mtu + overhead)",
+                    format_size(self.burst),
+                    self.max_frame()
+                ));
+            }
+        }
+        self.qdisc.validate().map_err(|e| format!("qdisc: {e}"))?;
         for (name, s) in [
             ("loss", &self.loss),
             ("duplicate", &self.duplicate),
@@ -417,10 +482,16 @@ impl LinkParams {
             parts.push(j);
         }
         parts.push(format!("rate {}", self.rate));
+        if self.burst > 0 {
+            parts.push(format!("burst {}", format_size(self.burst)));
+        }
         if self.overhead > 0 {
             parts.push(format!("overhead {}B", self.overhead));
         }
         parts.push(format!("queue {}", self.queue));
+        if self.qdisc != QueueDiscipline::DropTail {
+            parts.push(format!("qdisc {}", self.qdisc));
+        }
         parts.push(format!("mtu {}", self.mtu));
         for (name, s) in [
             ("loss", &self.loss),
@@ -464,9 +535,10 @@ pub struct LinkOverrides {
     pub jitter_correlation: Option<PercentValue>,
     /// Whether jitter may reorder.
     pub jitter_reorders: Option<bool>,
-    /// Serialization rate.
+    /// Serialization rate of frames (IP packet plus `overhead`; see
+    /// [`LinkParams::rate`]).
     pub rate: Option<RateValue>,
-    /// Per-frame overhead bytes.
+    /// Link-layer bytes per frame (see [`LinkParams::overhead`]).
     pub overhead: Option<u32>,
     /// Queue limit.
     pub queue: Option<QueueLimitValue>,
@@ -486,6 +558,10 @@ pub struct LinkOverrides {
     pub max_in_flight: Option<SizeValue>,
     /// Routing cost.
     pub cost: Option<u64>,
+    /// Queue discipline.
+    pub qdisc: Option<QueueDiscipline>,
+    /// Token bucket depth.
+    pub burst: Option<SizeValue>,
 }
 
 impl LinkOverrides {
@@ -510,8 +586,15 @@ impl LinkOverrides {
             reorder,
             reorder_delay,
             max_in_flight,
-            cost
+            cost,
+            qdisc,
+            burst
         );
+    }
+
+    /// True if no field is set.
+    pub fn is_empty(&self) -> bool {
+        *self == LinkOverrides::default()
     }
 
     /// Applies the set fields to `p`. `geo_delay` resolves a geographic
@@ -525,7 +608,7 @@ impl LinkOverrides {
         if let Some(d) = self.delay {
             p.delay = match d {
                 DelaySpec::Fixed(v) => v,
-                DelaySpec::Geo { extra } => geo_delay()? + extra,
+                DelaySpec::Geo { extra } => geo_delay()?.saturating_add(extra),
             };
         }
         if let Some(v) = self.jitter {
@@ -573,6 +656,12 @@ impl LinkOverrides {
         if let Some(v) = self.cost {
             p.cost = Some(v);
         }
+        if let Some(v) = self.qdisc {
+            p.qdisc = v;
+        }
+        if let Some(v) = self.burst {
+            p.burst = v.0;
+        }
         Ok(())
     }
 
@@ -580,19 +669,19 @@ impl LinkOverrides {
 
     /// Sets a fixed propagation delay.
     pub fn delay(mut self, d: Duration) -> Self {
-        self.delay = Some(DelaySpec::Fixed(d.as_nanos() as u64));
+        self.delay = Some(DelaySpec::Fixed(duration_ns(d)));
         self
     }
     /// Derives the delay from the endpoints' locations, plus `extra`.
     pub fn geo_delay(mut self, extra: Duration) -> Self {
         self.delay = Some(DelaySpec::Geo {
-            extra: extra.as_nanos() as u64,
+            extra: duration_ns(extra),
         });
         self
     }
     /// Sets the jitter amplitude.
     pub fn jitter(mut self, j: Duration) -> Self {
-        self.jitter = Some(DurationValue(j.as_nanos() as u64));
+        self.jitter = Some(DurationValue(duration_ns(j)));
         self
     }
     /// Sets the jitter distribution.
@@ -610,12 +699,14 @@ impl LinkOverrides {
         self.jitter_reorders = Some(r);
         self
     }
-    /// Sets the rate.
+    /// Sets the rate: serialization of IP packets plus `overhead` (see
+    /// [`LinkParams::rate`]).
     pub fn rate(mut self, r: Rate) -> Self {
         self.rate = Some(RateValue(r));
         self
     }
-    /// Sets the per-frame overhead.
+    /// Sets the link-layer bytes counted per frame (38 for Ethernet; see
+    /// [`LinkParams::overhead`]).
     pub fn overhead(mut self, bytes: u32) -> Self {
         self.overhead = Some(bytes);
         self
@@ -652,7 +743,7 @@ impl LinkOverrides {
     }
     /// Sets the reorder hold-back.
     pub fn reorder_delay(mut self, d: Duration) -> Self {
-        self.reorder_delay = Some(DurationValue(d.as_nanos() as u64));
+        self.reorder_delay = Some(DurationValue(duration_ns(d)));
         self
     }
     /// Sets the in-flight safety bound.
@@ -663,6 +754,16 @@ impl LinkOverrides {
     /// Sets the routing cost.
     pub fn cost(mut self, c: u64) -> Self {
         self.cost = Some(c);
+        self
+    }
+    /// Sets the queue discipline.
+    pub fn qdisc(mut self, q: QueueDiscipline) -> Self {
+        self.qdisc = Some(q);
+        self
+    }
+    /// Sets the token bucket depth in bytes (0: no bucket).
+    pub fn burst(mut self, bytes: u64) -> Self {
+        self.burst = Some(SizeValue(bytes));
         self
     }
 }
