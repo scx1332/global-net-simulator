@@ -1,0 +1,169 @@
+# Several clients and several servers sharing one long, fast bottleneck.
+#
+#   c1 --(lan)------\                                      /--(datacenter)-- s1
+#   c2 --(lan)-------+-- site-a ==(1 Gbit/s, 18 ms)== site-b --+--(datacenter)-- s2
+#   c3 --(lan)------/        4 MiB queue each way              \--(datacenter)-- s3
+#   c4 --(wifi-bad)-/                                           \-(datacenter)-- s4
+#
+# The site-a--site-b link is the shared bottleneck: 1 Gbit/s, 18 ms one
+# way, 4 MiB queue (about 34 ms at 1 Gbit/s). c4 sits behind a lossy,
+# jittery Wi-Fi link.
+#
+# Downloads (server to client) use 750 Mbit/s of the bottleneck. From 1 s to
+# 1.5 s a "surge" flow adds 400 Mbit/s: the shared queue fills and every
+# flow crossing it sees the extra queueing delay, then tail drops. Each
+# client also sends a small request stream back.
+#
+#   gns check examples/shared-bottleneck.toml
+#   gns run examples/shared-bottleneck.toml --virtual --links
+#   gns run examples/shared-bottleneck.toml --workers 4 --links
+
+[simulation]
+seed = 11
+
+[[host]]
+name = "c1"
+ip = "10.1.0.1"
+
+[[host]]
+name = "c2"
+ip = "10.1.0.2"
+
+[[host]]
+name = "c3"
+ip = "10.1.0.3"
+
+[[host]]
+name = "c4"
+ip = "10.1.0.4"
+
+[[host]]
+name = "s1"
+ip = "10.2.0.1"
+
+[[host]]
+name = "s2"
+ip = "10.2.0.2"
+
+[[host]]
+name = "s3"
+ip = "10.2.0.3"
+
+[[host]]
+name = "s4"
+ip = "10.2.0.4"
+
+[[router]]
+name = "site-a"
+
+[[router]]
+name = "site-b"
+
+[[link]]
+a = "c1"
+b = "site-a"
+profile = "lan"
+
+[[link]]
+a = "c2"
+b = "site-a"
+profile = "lan"
+
+[[link]]
+a = "c3"
+b = "site-a"
+profile = "lan"
+
+[[link]]
+a = "c4"
+b = "site-a"
+profile = "wifi-bad"
+
+[[link]]
+a = "site-a"
+b = "site-b"
+rate = "1gbit"
+delay = "18ms"
+queue = "4MiB"
+
+[[link]]
+a = "site-b"
+b = "s1"
+profile = "datacenter"
+
+[[link]]
+a = "site-b"
+b = "s2"
+profile = "datacenter"
+
+[[link]]
+a = "site-b"
+b = "s3"
+profile = "datacenter"
+
+[[link]]
+a = "site-b"
+b = "s4"
+profile = "datacenter"
+
+# Downloads through the shared bottleneck.
+[[flow]]
+name = "s1->c1"
+from = "s1"
+to = "c1"
+rate = "250mbit"
+
+[[flow]]
+name = "s2->c2"
+from = "s2"
+to = "c2"
+rate = "250mbit"
+
+[[flow]]
+name = "s3->c3"
+from = "s3"
+to = "c3"
+rate = "250mbit"
+
+[[flow]]
+name = "s4->c4"
+from = "s4"
+to = "c4"
+rate = "10mbit"
+
+[[flow]]
+name = "surge s1->c2"
+from = "s1"
+to = "c2"
+rate = "400mbit"
+start = "1s"
+duration = "500ms"
+
+# Small request streams in the other direction.
+[[flow]]
+name = "c1->s1"
+from = "c1"
+to = "s1"
+rate = "2mbit"
+size = 100
+
+[[flow]]
+name = "c2->s2"
+from = "c2"
+to = "s2"
+rate = "2mbit"
+size = 100
+
+[[flow]]
+name = "c3->s3"
+from = "c3"
+to = "s3"
+rate = "2mbit"
+size = 100
+
+[[flow]]
+name = "c4->s4"
+from = "c4"
+to = "s4"
+rate = "2mbit"
+size = 100

@@ -1,0 +1,188 @@
+# A small world in geographic mode: one backbone router per city, links whose
+# propagation delay comes from the great-circle distance
+# (delay = distance * route_factor / fibre_speed, see docs/design.md, 14),
+# and one host per city on a metro access link.
+#
+#   gns check examples/world.toml       # shows computed delays and routes
+#   gns run examples/world.toml --virtual
+
+[simulation]
+seed = 42
+
+[simulation.geo]
+fibre_speed = 204190.0   # km/s, light in silica fibre (group index ~1.468)
+route_factor = 1.3       # cable path / great circle (assumption)
+
+[defaults]
+rate = "10gbit"
+queue = "10ms"
+
+[profiles.backbone]
+description = "long-haul backbone link, delay from geography"
+delay = "geo+0.5ms"      # plus 0.5 ms for equipment along the path (assumption)
+rate = "10gbit"
+queue = "10ms"
+
+[profiles.access]
+base = "metro-fibre"
+rate = "1gbit"
+
+# Backbone routers.
+[[router]]
+name = "fra"
+location = "Frankfurt"
+
+[[router]]
+name = "lon"
+location = "London"
+
+[[router]]
+name = "nyc"
+location = "New York"
+
+[[router]]
+name = "sfo"
+location = "San Francisco"
+
+[[router]]
+name = "tyo"
+location = "Tokyo"
+
+[[router]]
+name = "sin"
+location = "Singapore"
+
+[[router]]
+name = "syd"
+location = "Sydney"
+
+[[router]]
+name = "sao"
+location = "Sao Paulo"
+
+# Backbone links.
+[[link]]
+a = "fra"
+b = "lon"
+profile = "backbone"
+
+[[link]]
+a = "lon"
+b = "nyc"
+profile = "backbone"
+
+[[link]]
+a = "fra"
+b = "nyc"
+profile = "backbone"
+
+[[link]]
+a = "nyc"
+b = "sfo"
+profile = "backbone"
+
+[[link]]
+a = "sfo"
+b = "tyo"
+profile = "backbone"
+
+[[link]]
+a = "tyo"
+b = "sin"
+profile = "backbone"
+
+[[link]]
+a = "sin"
+b = "syd"
+profile = "backbone"
+
+[[link]]
+a = "sfo"
+b = "syd"
+profile = "backbone"
+
+[[link]]
+a = "fra"
+b = "sin"
+profile = "backbone"
+
+[[link]]
+a = "nyc"
+b = "sao"
+profile = "backbone"
+
+[[link]]
+a = "lon"
+b = "sao"
+profile = "backbone"
+
+# One host per city.
+[[host]]
+name = "h-fra"
+ip = "10.0.1.1"
+location = "Frankfurt"
+
+[[host]]
+name = "h-nyc"
+ip = "10.0.2.1"
+location = "New York"
+
+[[host]]
+name = "h-tyo"
+ip = "10.0.3.1"
+location = "Tokyo"
+
+[[host]]
+name = "h-syd"
+ip = "10.0.4.1"
+location = "Sydney"
+
+[[host]]
+name = "h-sao"
+ip = "10.0.5.1"
+location = "Sao Paulo"
+
+[[link]]
+a = "h-fra"
+b = "fra"
+profile = "access"
+
+[[link]]
+a = "h-nyc"
+b = "nyc"
+profile = "access"
+
+[[link]]
+a = "h-tyo"
+b = "tyo"
+profile = "access"
+
+[[link]]
+a = "h-syd"
+b = "syd"
+profile = "access"
+
+[[link]]
+a = "h-sao"
+b = "sao"
+profile = "access"
+
+[[flow]]
+from = "h-fra"
+to = "h-nyc"
+rate = "20mbit"
+
+[[flow]]
+from = "h-fra"
+to = "h-syd"
+rate = "20mbit"
+
+[[flow]]
+from = "h-tyo"
+to = "h-sao"
+rate = "20mbit"
+
+[[flow]]
+from = "h-syd"
+to = "h-fra"
+rate = "20mbit"

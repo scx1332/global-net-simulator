@@ -1,0 +1,78 @@
+# Two hosts behind routers, with a slow bottleneck in the middle of a
+# transatlantic path.
+#
+#   alice --(lan)-- r-fra --(metro-fibre)-- r-lon ==(transatlantic, 100 Mbit/s)== r-nyc --(lan)-- bob
+#
+# The 100 Mbit/s bottleneck has a 4 MiB queue (about 335 ms at that rate):
+# a flow above 100 Mbit/s fills it, then loses packets at its tail.
+#
+#   gns check examples/transatlantic.toml
+#   gns run examples/transatlantic.toml --virtual
+#   gns run examples/transatlantic.toml --duration 3s --links
+
+[simulation]
+seed = 7
+
+[[host]]
+name = "alice"
+ip = "10.1.0.10"
+
+[[host]]
+name = "bob"
+ip = "10.2.0.10"
+
+[[router]]
+name = "r-fra"
+
+[[router]]
+name = "r-lon"
+
+[[router]]
+name = "r-nyc"
+
+[[link]]
+a = "alice"
+b = "r-fra"
+profile = "lan"
+
+[[link]]
+a = "r-fra"
+b = "r-lon"
+profile = "metro-fibre"
+delay = "6ms"           # Frankfurt - London is about 640 km great-circle
+
+[[link]]
+a = "r-lon"
+b = "r-nyc"
+profile = "transatlantic"
+rate = "100mbit"        # the bottleneck
+queue = "4MiB"
+
+[[link]]
+a = "r-nyc"
+b = "bob"
+profile = "lan"
+
+# A flow that fits through the bottleneck, and one that later overloads it.
+[[flow]]
+name = "steady"
+from = "alice"
+to = "bob"
+rate = "40mbit"
+size = 1200
+
+[[flow]]
+name = "burst"
+from = "alice"
+to = "bob"
+rate = "100mbit"
+size = 1200
+start = "1s"
+duration = "1s"
+
+[[flow]]
+name = "reverse"
+from = "bob"
+to = "alice"
+rate = "5mbit"
+size = 200

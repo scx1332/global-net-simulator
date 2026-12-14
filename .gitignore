@@ -1,0 +1,6 @@
+/target/
+/scratch/
+*.pcapng
+*.swp
+.idea/
+.vscode/

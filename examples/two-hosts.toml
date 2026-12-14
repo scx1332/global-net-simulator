@@ -1,0 +1,36 @@
+# Two hosts and one link: the smallest useful topology.
+#
+#   gns check examples/two-hosts.toml
+#   gns run examples/two-hosts.toml --virtual
+#   gns run examples/two-hosts.toml --duration 3s
+
+[simulation]
+seed = 1
+
+[[host]]
+name = "client"
+ip = ["10.0.0.1", "fd00::1"]
+
+[[host]]
+name = "server"
+ip = ["10.0.0.2", "fd00::2"]
+
+[[link]]
+a = "client"
+b = "server"
+delay = "10ms"          # one way, both directions: 20 ms round trip
+rate = "100mbit"
+queue = "1000p"
+
+[[flow]]
+from = "client"
+to = "server"
+rate = "50mbit"         # IP packet rate: payload + 28 bytes of headers
+size = 1200
+
+[[flow]]
+from = "server"
+to = "client"
+rate = "1mbit"
+size = 100
+ipv6 = true

@@ -1,0 +1,57 @@
+# A phone on a lossy LTE uplink talking to a server in a data centre.
+#
+#   phone --(lte, custom loss)-- tower-gw --(metro-fibre)-- dc-edge --(datacenter)-- server
+#
+#   gns run examples/mobile.toml --virtual
+
+[simulation]
+seed = 3
+
+[profiles.lte-lossy]
+base = "lte"
+description = "LTE with bursty uplink loss (mean 1.07 %)"
+
+[profiles.lte-lossy.a_to_b]
+loss = { model = "gilbert-elliott", p = "0.5%", r = "20%", loss_good = "0.1%", loss_bad = "40%" }
+
+[[host]]
+name = "phone"
+ip = "10.10.0.2"
+
+[[host]]
+name = "server"
+ip = "10.20.0.2"
+
+[[router]]
+name = "tower-gw"
+
+[[router]]
+name = "dc-edge"
+
+[[link]]
+a = "phone"             # access profiles: a is the subscriber side (a->b is up)
+b = "tower-gw"
+profile = "lte-lossy"
+
+[[link]]
+a = "tower-gw"
+b = "dc-edge"
+profile = "metro-fibre"
+delay = "4ms"
+
+[[link]]
+a = "dc-edge"
+b = "server"
+profile = "datacenter"
+
+[[flow]]
+name = "upload"
+from = "phone"
+to = "server"
+rate = "8mbit"
+
+[[flow]]
+name = "download"
+from = "server"
+to = "phone"
+rate = "20mbit"

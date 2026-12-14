@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/gns-core", "crates/gns", "crates/gns-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+gns-core = { path = "crates/gns-core" }
+gns = { path = "crates/gns" }
+bytes = "1.10"
+serde = { version = "1.0.200", features = ["derive"] }
+serde_json = "1.0.120"
+toml = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+proptest = "1.7"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+[profile.release]
+debug = 1
+codegen-units = 4
+
+[profile.bench-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
